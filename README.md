@@ -49,6 +49,14 @@ FGP/
 
 ## 快速开始
 
+### 当前 LIP 平移方案：online_guarded
+
+`online_fgp+LIP.py` 已默认接入完整 `online_guarded`：V3 速度与接触预测、
+脚部几何/接触高度校准、固定平面反馈、初始化超时回退和无效 IMU 姿态保持。
+运行 `python "online_fgp+LIP.py"`；恢复旧入口使用 `--stage-tran off`。
+要求 30 Hz 输入及平地假设。权重、接口、预热与 Unity 坐标约定见
+[stage_tran/README.md](stage_tran/README.md)。ASIP/GlobalPose 入口未切换。
+
 ### 1. 准备本地权重与资源
 
 下载并解压到项目根目录：
@@ -137,6 +145,67 @@ python cano_eval.py
 ```
 
 > 若评测数据缺少 `vacc_10` / `vrot_10` 等 GT 量，先运行 `synth_vacc_vrot.py` 生成。
+
+### 在线与离线的配对基线
+
+`cano_baseline.py` 使用相同权重和输入逐窗口回放，无需传感器或 Unity：
+
+```bash
+python cano_baseline.py --root /path/to/evaluation/data \
+  --checkpoint checkpoints/canonicalization/U100hL7.07h_residual.pth \
+  --output logs/cano_baseline.json
+python -m unittest test_cano_baseline -v
+```
+
+数据根目录可为单段动作或包含多段动作的目录，每段必须同时有
+`acc.pt`、`rot.pt`、`vacc_10.pt`、`vrot_10.pt`。默认 B 模型、10 路输入，
+按原评测规则去掉 11 路输入的第 6 路；少传感器布局需指定
+`--imu-ids`，以及必要的 `--combo`，含义与 `paths.EVAL_SUITE` 一致。
+
+默认窗口 30、离线步长 10；各方法仅统计相同目标帧 `[29, T-29)`，
+避免预热、截短尾窗和未来不足造成不公平比较。输出 JSON 保存配置、
+权重 SHA256、逐段及逐 IMU 结果，同时生成同名 Markdown 报告：
+
+- `delay_0`：最近 30 帧只交付末帧，无未来、无 EMA。
+- `delay_3/5/10/14`：相同 30 帧窗口中交付较早的目标帧，与该目标的 GT 对齐。
+- `offline_single`：沿用离线窗口，对每帧选三角权重最大的一次预测；相同权重时选较早窗口，不看 GT。
+- `offline_prefix`：保留上述窗口起点和目标位置，仅截掉目标之后的未来帧。
+- `offline_overlap`：原 `cano_eval.py` 的三角权重重叠融合，在计分区间内等价。
+- `causal_ema`：严格末帧输出再应用在线 EMA，默认旧输出权重 `0.08`，单独统计。
+
+误差减少量按 `delay_0 -> offline_prefix -> offline_single -> offline_overlap`
+拆成历史长度/位置、补充未来帧、重叠融合三项；三项相加等于总差距。
+补充未来帧也会改变全局条件池化；融合可能包含比最大权重单窗口看得更远的预测，
+因此不要把它解读为固定未来预算下的纯平均收益。
+固定延迟曲线则是在长度不变时，用未来帧替换部分历史帧。
+
+所有方法默认统一用 FP32、关闭 TF32、对输入旋转做在线同款归一化；
+`--no-normalize-input` 可统一切到原离线输入口径。`--batch-size` 只批量处理
+独立窗口，不扩大任何单个窗口的时间上下文，运行耗时不代表在线延迟。
+本对照不验证数据是否独立于训练集。
+
+### LIP 下游姿态配对评测
+
+LIP 的两个 EasyLSTM 必须显式使用 `act_func="tanh"`，与 LIPN 训练和
+`evaluation_10.py` 一致。旧在线拷贝写死 ReLU，即使权重严格加载成功也会产生错误结果；
+激活层没有参数，不能通过检查 state_dict 是否匹配来发现此差异。
+
+```bash
+python lip_pose_baseline.py --root /path/to/evaluation/data \
+  --output logs/lip_pose_baseline.json
+python -m unittest test_lip_pose_baseline -v
+```
+
+额外需要每段的 `pose.pt`。评测使用当前在线 LIP 的输入打包、网络结构和隐藏状态初始化，
+并在真实权重上验证整段推理与实际逐帧调用一致、截短未来不影响历史输出。
+各方法从第 29 帧启动 LIP，计分区间同为 `[29, T-29)`，不平移预测或使用 GT 初始化。
+比较严格在线、单窗口中部、截去未来的对应前缀、离线融合、当前在线 EMA、原始 IMU、GT IMU。
+
+主要指标保留全部 24 个关节；MPJPE 单位 cm，仅对齐骨盆位置，角度为 FK 后全局关节旋转误差。
+`local_*` 指双方根旋转设为单位阵后重新做 FK 的指标，不是局部关节旋转误差。
+JSON 另外保存屏蔽末端等关节的兼容指标、逐关节误差、逐动作结果和权重 SHA256。
+统计按有效帧数加权；GT IMU 仅为参考输入，不保证姿态误差为零。
+本评测隔离 canonicalization 对 LIP 原始姿态的影响，不包含 stage_tran 的姿态修正、平移或 Unity 渲染。
 
 ## 模型对照
 

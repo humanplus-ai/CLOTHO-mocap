@@ -16,7 +16,11 @@ def run_mode3():
     # os.system('start Unity_exe/mode1/mode1.exe')
     os.system('start Unity_exe/SOLO/SOLO.exe')
     # os.system('start Unity_exe/modegxx/mode2.exe')
-    return 
+    return
+
+def run_mode_compare_global():
+    os.system('start Unity_exe/global_exe/global1.exe')
+    return
 def run_mode4():
     # os.system('start Unity_exe/mode1/mode1.exe')
     os.system('start Unity_exe/mode_local/mode2.exe')

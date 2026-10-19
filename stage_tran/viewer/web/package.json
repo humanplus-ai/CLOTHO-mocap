@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {"three": "0.180.0", "lucide": "0.468.0"},
+  "devDependencies": {"playwright": "1.56.1", "pngjs": "7.0.0"}
+}

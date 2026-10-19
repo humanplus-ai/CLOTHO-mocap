@@ -79,6 +79,11 @@ LIP_CHECKPOINT_PATH = os.path.join(
 )
 SMPL_MODEL_FILE = "models/SMPL_male.pkl"
 
+# Current translation mode is calibrated for 30 Hz and a shared flat floor.
+STAGE_TRAN_MODE = "online_guarded"
+STAGE_TRAN_ASSUME_FLAT_FLOOR = True
+STAGE_TRAN_UNITY_OFFSET = (0.0, 1.0, 0.0)
+
 UNITY_DOUBLE_VIEW = True
 PERF_PRINT_ENABLED = True
 
@@ -127,6 +132,17 @@ def unity_args_setting():
 
     parser.add_argument('--fps', default=60, type=int
                         , help='The frame rate at which the animation is played')
+
+    parser.add_argument('--stage-tran', choices=['online_guarded', 'off'], default=STAGE_TRAN_MODE,
+                        help='Root translation and foot geometry correction mode')
+    # Python 3.8 没有 BooleanOptionalAction，用一对开关保留同样的默认值。
+    parser.add_argument('--stage-tran-flat-floor', dest='stage_tran_flat_floor',
+                        action='store_true',
+                        help='Enable the explicit flat-floor assumption required by online_guarded')
+    parser.add_argument('--no-stage-tran-flat-floor', dest='stage_tran_flat_floor',
+                        action='store_false',
+                        help='Disable the explicit flat-floor assumption')
+    parser.set_defaults(stage_tran_flat_floor=STAGE_TRAN_ASSUME_FLAT_FLOOR)
 
     args = parser.parse_args()
 
@@ -458,6 +474,7 @@ FOOT_GROUND_MARGIN = 0.01
 foot_lock_state = None
 lip_pose_predictor = None
 smpl_body_model = None
+stage_tran_predictor = None
 
 
 def pack_lip_imu_frame(acc: torch.Tensor, rot: torch.Tensor, imu_num=LIP_IMU_NUM, acc_scale=LIP_ACC_SCALE):
@@ -513,6 +530,7 @@ class RealtimeLIPPredictor:
 
 
 def build_lip_model(imu_num=LIP_IMU_NUM):
+    # This checkpoint was trained with Tanh; activations are absent from state_dict.
     model_s1 = EasyLSTM(
         n_input=imu_num * 9,
         n_hidden=256,
@@ -520,6 +538,7 @@ def build_lip_model(imu_num=LIP_IMU_NUM):
         n_lstm_layer=2,
         bidirectional=False,
         output_type="seq",
+        act_func="tanh",
         dropout=0.2,
     ).to(device)
     model_s2 = EasyLSTM(
@@ -529,6 +548,7 @@ def build_lip_model(imu_num=LIP_IMU_NUM):
         n_lstm_layer=2,
         bidirectional=False,
         output_type="seq",
+        act_func="tanh",
         dropout=0.2,
     ).to(device)
     return BiPoser(net_s1=model_s1, net_s2=model_s2, export_mode=True).to(device)
@@ -602,6 +622,8 @@ def data_transmit(fps=30):
     global w_ema, imu_denoiser
     global fps_print_count, fps_print_last_time
     global perf_denoise_ms_accum, perf_pose_ms_accum, lip_pose_predictor
+    if stage_tran_predictor is not None and fps != stage_tran_predictor.config["fps"]:
+        raise ValueError("online_guarded requires 30 Hz pose/IMU frames")
     fc = FpsController(set_fps=fps)
     # 如果使用离线文件，先读取全部行，否则等待传感器数据
     if OFFLINE_MODE:
@@ -636,6 +658,7 @@ def data_transmit(fps=30):
     #     print(3 - i)
     frame_idx_pt = 0
     tran0 = None
+    stage_tran_status = None
     while RUNNING:
         # time.sleep(1 / fps)
         fc.sleep()
@@ -707,6 +730,10 @@ def data_transmit(fps=30):
             record_begin_t = time.time()
             if lip_pose_predictor is not None:
                 lip_pose_predictor.reset()
+            if stage_tran_predictor is not None:
+                stage_tran_predictor.reset()
+            stage_tran_status = None
+            tran0 = None
             reset_foot_lock_state()
             R_prev_cache = None
             last_time_cache = None
@@ -798,9 +825,8 @@ def data_transmit(fps=30):
                     print(f'使用离线 pt 数据帧 {frame_idx_pt}/{N_frame}', end='\r')
 
                     acc_pose = acc.to(device=device, dtype=torch.float32).view(10, 3)
-                    rot_pose = art.math.normalize_rotation_matrix(
-                        rot.to(device=device, dtype=torch.float32).view(10, 3, 3)
-                    )
+                    # Preserve missing zero rotations for the packet guard.
+                    rot_pose = rot.to(device=device, dtype=torch.float32).view(10, 3, 3)
                 else:
                     # 你的 reorder 逻辑保留
                     if len(data)==132:
@@ -830,7 +856,18 @@ def data_transmit(fps=30):
                     continue
 
                 pose_t0 = time.perf_counter()
-                pose_mat, tran = lip_pose_predictor.step(acc_pose, rot_pose)
+                if stage_tran_predictor is not None:
+                    stage_result = stage_tran_predictor.step_with_pose_predictor(
+                        lip_pose_predictor.step, acc_pose, rot_pose,
+                    )
+                    pose_mat = stage_result["pose"]
+                    tran = stage_result["translation"]
+                    status = stage_result["diagnostics"]["status"]
+                    if status != stage_tran_status:
+                        print(f"\n[StageTran online_guarded] {status}")
+                        stage_tran_status = status
+                else:
+                    pose_mat, tran = lip_pose_predictor.step(acc_pose, rot_pose)
                 pose_mat = pose_mat.detach().cpu()
                 tran = tran.detach().cpu()
                 perf_pose_ms_accum += (time.perf_counter() - pose_t0) * 1000.0
@@ -840,8 +877,9 @@ def data_transmit(fps=30):
                 # pose_aa = art.math.rotation_matrix_to_axis_angle(pose_mat)
                 # ✅ 把 pose_mat 转成 preprocess能吃的格式
                 pose_repr = pose_mat_to_repr(pose_mat, my_server.rotation_type)
-                pose_repr[45:48] =torch.tensor([0,0,0])
-                pose_repr[36:39] =torch.tensor([0,0,0])
+                if stage_tran_predictor is None:
+                    pose_repr[45:48] =torch.tensor([0,0,0])
+                    pose_repr[36:39] =torch.tensor([0,0,0])
                 
  
                 # my_server.operator(data_auto)
@@ -852,13 +890,16 @@ def data_transmit(fps=30):
                 # ✅ 用你原来的 update_data，保持 UDP/Unity 不变
                 try:
                     if hasattr(my_server, 'conn') and my_server.conn is not None:
-                        if FOOT_LOCK_ENABLED:
+                        if FOOT_LOCK_ENABLED and stage_tran_predictor is None:
                             tran = stabilize_root_translation(pose_mat, tran)
                         if args.mode == 'single_global':
-                            # tran[1]+=my_server.root_height
-                            tran[2] *= 0.7
-                            tran[1]+= 1
-                            my_server.update_data_global(pose_repr,tran)
+                            display_tran = tran.clone()
+                            if stage_tran_predictor is not None:
+                                display_tran += display_tran.new_tensor(STAGE_TRAN_UNITY_OFFSET)
+                            else:
+                                display_tran[2] *= 0.7
+                                display_tran[1] += 1
+                            my_server.update_data_global(pose_repr, display_tran)
                         elif args.mode == 'single_local':
                             tran = torch.tensor([0,0,0],dtype=pose_repr.dtype)
                             my_server.update_data_twins(pose_repr, tran, pose_repr,tran)
@@ -910,6 +951,14 @@ if __name__ == "__main__":
     lip_net.restore(lip_ckpt)
     lip_net.eval()
     lip_pose_predictor = RealtimeLIPPredictor(lip_net, imu_num=LIP_IMU_NUM)
+
+    if args.stage_tran == "online_guarded":
+        from stage_tran import OnlineGuarded
+
+        stage_tran_predictor = OnlineGuarded(
+            SMPL_MODEL_FILE, assume_flat_floor=args.stage_tran_flat_floor, device=device,
+        )
+        print("[StageTran] online_guarded enabled: 30 Hz, 29-frame warmup, flat floor")
 
     smpl_path = os.path.abspath(SMPL_MODEL_FILE)
     if os.path.exists(smpl_path):

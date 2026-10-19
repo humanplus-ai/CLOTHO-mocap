@@ -1,11 +1,12 @@
 import torch
 
 from .base_models import *
+from .layers.activations import activation_layer
 
 
 class EasyLSTM(BaseModel):
     def __init__(self, n_input, n_output, n_hidden, n_lstm_layer, bidirectional=False, dropout=0.2,
-                 output_type='seq', use_cell_state=True):
+                 output_type='seq', use_cell_state=True, act_func='relu'):
         """
         LSTM network with 2 Linear Layer. The input size should be [batch, seq_len, n_input]
         Args:
@@ -26,7 +27,7 @@ class EasyLSTM(BaseModel):
         # self.bn = nn.BatchNorm1d(num_features=n_input)
         self.dropout = nn.Dropout(dropout)
         self.fc_1 = nn.Linear(n_input, n_hidden)
-        self.relu = nn.ReLU()
+        self.act_func = activation_layer(act_name=act_func)
 
         self.lstm = nn.LSTM(n_hidden, n_hidden, n_lstm_layer, batch_first=True, bidirectional=bidirectional)
 
@@ -51,7 +52,7 @@ class EasyLSTM(BaseModel):
 
         x = self.fc_1(x)
         x = self.dropout(x)
-        x = self.relu(x)
+        x = self.act_func(x)
 
         h_0 = self.h_0.repeat(1, x.shape[0], 1)
         c_0 = self.c_0.repeat(1, x.shape[0], 1)
@@ -73,7 +74,7 @@ class EasyLSTM(BaseModel):
     def forward_seq(self, x, *args):
         x = self.fc_1(x)
         x = self.dropout(x)
-        x = self.relu(x)
+        x = self.act_func(x)
 
         if len(args) > 0:
             h_0, c_0 = args

@@ -61,6 +61,8 @@ def run_imu_canonicalize_on_sequence2(
 
     if hop is None:
         hop = chunk_len // 2 or 1
+    if chunk_len < 1 or hop < 1 or hop > chunk_len:
+        raise ValueError("Require 1 <= hop <= chunk_len")
 
     vis_ids_full = torch.arange(K_out, dtype=torch.long, device=device).unsqueeze(0)
     out_accum = torch.zeros(T, K_out, 9, dtype=torch.float32, device=device)
@@ -90,13 +92,15 @@ def run_imu_canonicalize_on_sequence2(
                 w = 1.0 - (torch.abs(idx - center) / center).clamp_(0, 1)
             else:
                 w = torch.ones(1, device=device)
-            w = w.view(L, 1, 1)
+            # Boundary frames must contribute even without overlapping windows.
+            w = w.clamp_min(0.1).view(L, 1, 1)
 
             out_accum[start:end] += w * clean_9
             w_accum[start:end] += w
             start += hop
 
-    w_accum = torch.clamp(w_accum, min=1e-6)
+    if not (w_accum > 0).all():
+        raise RuntimeError("Canonicalization left uncovered frames")
     return out_accum / w_accum
 
 

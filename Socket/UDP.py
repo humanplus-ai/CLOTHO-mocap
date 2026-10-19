@@ -1191,6 +1191,8 @@ class DataProcessServer_FullBody():
             print('内置Unity启动中')
             if self.unity_mode == 'single_global':
                 run_mode3()
+            elif self.unity_mode == 'compare_global':
+                run_mode_compare_global()
             elif self.unity_mode == 'twins':
                 run_mode2()
             elif self.unity_mode == 'single':
@@ -1329,7 +1331,20 @@ class DataProcessServer_FullBody():
         ','.join(['%g' % v for v in pose2]) + '#' +
         ','.join(['%g' % v for v in tran2]) + '@'
         )
-        self.conn.send(s.encode('utf8')) 
+        self.conn.send(s.encode('utf8'))
+
+    def update_data_compare_global(self, data1, tran1, data2, tran2):
+        pose1 = preprocess(data1, self.rotation_type).numpy().reshape(-1)
+        pose2 = preprocess(data2, self.rotation_type).numpy().reshape(-1)
+        shape = ','.join(['0'] * 10)
+        s = (
+            ','.join(['%g' % v for v in pose1]) + '#' +
+            ','.join(['%g' % v for v in tran1]) + '$' +
+            ','.join(['%g' % v for v in pose2]) + '#' +
+            ','.join(['%g' % v for v in tran2]) + '$' +
+            shape + '$' + shape + '@'
+        )
+        self.conn.send(s.encode('utf8'))
 
 
     def apply_fk(self, rotations, positions, parents):
@@ -1895,6 +1910,7 @@ class DataProcessServer_FullBody():
         self.acc_offsets = torch.FloatTensor([[0, 0, 9.8]]).repeat(self.imu_num, 1).unsqueeze(-1)
 
         accs = accs - self.acc_offsets
+        
         # oris转到smpl->bone, 然后补正
         oris = self.global_shift.matmul(self.smpl2imu).matmul(oris).matmul(self.device2bone).matmul(self.local_shift)
         # acc转到smpl 并补正

@@ -6,10 +6,16 @@ import time
 import torch
 import numpy as np
 import articulate as art
-import carticulate as cart
+try:
+    import carticulate as cart
+except ImportError:
+    cart = None
 from scipy.sparse import csc_array
 from scipy.sparse.linalg import lsqr
-from qpsolvers import solve_qp
+try:
+    from qpsolvers import solve_qp
+except ImportError:
+    solve_qp = None
 
 
 class Scene:
@@ -468,7 +474,8 @@ class Full_GR_OV_10(torch.nn.Module):
         show_stationary = False
         show_torque = False
 
-    def __init__(self):
+    def __init__(self, weights_path='checkpoints/globalpose/weights.pt',
+                 body_model_path='models/SMPL_male.pkl', enable_physics=True):
         from articulate.utils.torch import RNN, RNNWithInit
         super(Full_GR_OV_10, self).__init__()
         self.plnet = RNNWithInit(
@@ -516,7 +523,7 @@ class Full_GR_OV_10(torch.nn.Module):
         # self.load_state_dict(torch.load(r'C:\Users\15482\Desktop\GlobalPose\data\U100hL7.07h_w_amass_finetuned_w_denoised\weights.pt')) # FGP final weights
         # self.load_state_dict(torch.load(r'C:\Users\15482\Desktop\GlobalPose\data\U100hL7.07h_w_amass_denoised_residual\Full-GR-OV\full\weights.pt'))
 
-        self.load_state_dict(torch.load('checkpoints/globalpose/weights.pt'))
+        self.load_state_dict(torch.load(weights_path, map_location='cpu', weights_only=True))
 
         # self.load_state_dict(torch.load('data/weights_finetuned_loose/Full-GR-OV/full//weights_40.pt'))
         # self.load_state_dict(torch.load('data/weights/Pose-GR/full/weights.pt'))
@@ -527,8 +534,10 @@ class Full_GR_OV_10(torch.nn.Module):
             [0,       0,        self.mu, -self.mu],
         ]) / np.sqrt(1 + self.mu ** 2)  # basis of friction cone
 
-        self.body_model = art.ParametricModel('models/SMPL_male.pkl', vert_mask=self.v_imu)
-        self.physics_model = cart.get_dynamic_model('models/SMPL_male.pkl')
+        self.body_model = art.ParametricModel(body_model_path, vert_mask=self.v_imu)
+        if enable_physics and (cart is None or solve_qp is None):
+            raise ImportError('Physics requires carticulate and qpsolvers; use enable_physics=False for fast inference')
+        self.physics_model = cart.get_dynamic_model(body_model_path) if enable_physics else None
         self.rnn_initialize()  # using T-pose
         self.eval()
 
