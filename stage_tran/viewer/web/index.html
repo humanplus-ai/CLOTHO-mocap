@@ -22,10 +22,10 @@
     <aside class="sequences">
       <div class="aside-head"><h2>测试序列</h2><span id="count">—</span></div>
       <label class="search"><i data-lucide="search"></i><input id="search" aria-label="搜索序列" placeholder="人员 / 动作 / 序列"></label>
-      <div class="filters"><select id="person" aria-label="人员"><option value="">全部人员</option></select><select id="sort" aria-label="排序"><option value="name">序列顺序</option><option value="worst">误差从大到小</option><option value="best">误差从小到大</option></select></div>
+      <div class="filters"><select id="dataset" aria-label="数据集"><option value="">全部数据集</option></select><select id="person" aria-label="人员"><option value="">全部人员</option></select><select id="sort" aria-label="排序"><option value="name">序列顺序</option><option value="worst">误差从大到小</option><option value="best">误差从小到大</option></select></div>
       <div class="list-label"><span>序列</span><span>RMSE · m</span></div>
       <div id="clip-list" class="clip-list" aria-label="序列列表"></div>
-      <footer class="aside-footer"><span>GreenOutfit</span><span id="dataset-count">46 clips · 5 people</span></footer>
+      <footer class="aside-footer"><span id="dataset-label">数据集</span><span id="dataset-count">—</span></footer>
     </aside>
     <main>
       <section class="clip-heading"><div><h1 id="clip-name">加载数据…</h1><p id="clip-meta">—</p><p id="method-note" hidden></p></div><span id="alignment-badge">起点平移对齐</span></section>
@@ -42,7 +42,7 @@
             <div class="motion-options"><label><input type="checkbox" id="root-align">根节点对齐</label><label><input type="checkbox" id="follow" checked>跟随</label><button id="reset-camera" class="icon-button" title="重置视角" aria-label="重置视角"><i data-lucide="scan"></i></button></div>
           </div>
           <div id="stage" class="stage">
-            <canvas id="motion-canvas" aria-label="GT 与预测三维骨架"></canvas>
+            <canvas id="motion-canvas" aria-label="GT 与预测 SMPL"></canvas>
             <div id="view-labels"><span class="gt-label">● GT</span><span class="pred-label">● 预测</span></div>
             <div id="motion-status" role="status">正在加载…</div>
             <span class="plane-label">参考平面 / 非实测地面</span>

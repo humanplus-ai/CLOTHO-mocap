@@ -30,59 +30,290 @@ async function fetchChecked(url,signal) {
 }
 
 const canvas = $('motion-canvas');
-let renderer, scene, camera, controls, gtActor, predActor, grid, axes, trails = [];
-const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
-const tmpMatrix = new THREE.Matrix4(), tmpQuaternion = new THREE.Quaternion();
-const up = new THREE.Vector3(0,1,0), tmpScale = new THREE.Vector3();
+let renderer, scene, camera, controls, gtActor, predActor, grid, axes, shadowGround, trails = [];
+let smpl = null;
+const SMPL_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19, 20, 21];
+const GT_BODY = '#b7c6e2';
+const PRED_BODY = '#dbc4cc';
+const GT_TRAIL = '#c5c8cc';
+const PRED_TRAIL = '#d2aeb8';
+const rotations = Array.from({length: 24}, () => new Float32Array(9));
+const matA = new Float32Array(9), matB = new Float32Array(9), matT = new Float32Array(9);
+const posedJoints = new Float32Array(72);
+const tmpA = new THREE.Vector3();
+let keyLight = null;
+
+/**
+ * 读取紧凑 SMPL 网格。顶点按当前帧的 24 个关节位置做线性蒙皮。
+ * @returns {Promise<void>}
+ */
+async function loadSmpl() {
+  const buffer = await (await fetchChecked('/smpl.bin')).arrayBuffer();
+  const view = new DataView(buffer);
+  const magic = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+  if (magic !== 'SMPL') throw new Error('SMPL 网格格式不正确');
+  const vertexCount = view.getUint32(4, true);
+  const faceCount = view.getUint32(8, true);
+  let offset = 12;
+  const restVertices = new Float32Array(buffer, offset, vertexCount * 3);
+  offset += vertexCount * 12;
+  const faces = new Uint16Array(buffer, offset, faceCount * 3);
+  offset += faceCount * 6;
+  const influences = new Uint8Array(buffer, offset, vertexCount * 4);
+  offset += vertexCount * 4;
+  const influenceWeights = new Float32Array(buffer, offset, vertexCount * 4);
+  offset += vertexCount * 16;
+  const restJoints = new Float32Array(buffer, offset, 72);
+  const children = Array.from({length: 24}, () => []);
+  SMPL_PARENTS.forEach((parent, joint) => { if (parent >= 0) children[parent].push(joint); });
+  smpl = {vertexCount, faces, restVertices, influences, influenceWeights, restJoints, children};
+}
+
+/** @param {Float32Array} matrix */
+function setIdentity(matrix) {
+  matrix.set([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+}
+
+/**
+ * 把行主序 3×3 矩阵作用到向量上。
+ * @param {Float32Array} matrix
+ * @param {number} x
+ * @param {number} y
+ * @param {number} z
+ * @param {Float32Array} out
+ */
+function matVec(matrix, x, y, z, out) {
+  out[0] = matrix[0] * x + matrix[1] * y + matrix[2] * z;
+  out[1] = matrix[3] * x + matrix[4] * y + matrix[5] * z;
+  out[2] = matrix[6] * x + matrix[7] * y + matrix[8] * z;
+}
+
+/**
+ * @param {Float32Array} left
+ * @param {Float32Array} right
+ * @param {Float32Array} out
+ */
+function matMul(left, right, out) {
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 3; col++) {
+      matT[row * 3 + col] = left[row * 3] * right[col] + left[row * 3 + 1] * right[3 + col] + left[row * 3 + 2] * right[6 + col];
+    }
+  }
+  out.set(matT);
+}
+
+/**
+ * 用单位四元数写入旋转矩阵。
+ * @param {number} x
+ * @param {number} y
+ * @param {number} z
+ * @param {number} w
+ * @param {Float32Array} out
+ */
+function quatToMat(x, y, z, w, out) {
+  const xx = x * x, yy = y * y, zz = z * z;
+  const xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+  out[0] = 1 - 2 * (yy + zz); out[1] = 2 * (xy - wz); out[2] = 2 * (xz + wy);
+  out[3] = 2 * (xy + wz); out[4] = 1 - 2 * (xx + zz); out[5] = 2 * (yz - wx);
+  out[6] = 2 * (xz - wy); out[7] = 2 * (yz + wx); out[8] = 1 - 2 * (xx + yy);
+}
+
+/**
+ * 求把单位向量 a 转到 b 的旋转。
+ * @param {number} ax
+ * @param {number} ay
+ * @param {number} az
+ * @param {number} bx
+ * @param {number} by
+ * @param {number} bz
+ * @param {Float32Array} out
+ */
+function rotationBetween(ax, ay, az, bx, by, bz, out) {
+  const dot = ax * bx + ay * by + az * bz;
+  if (dot > 0.999999) { setIdentity(out); return; }
+  let x, y, z, w;
+  if (dot < -0.999999) {
+    x = Math.abs(ax) < 0.9 ? 0 : -az;
+    y = Math.abs(ax) < 0.9 ? az : 0;
+    z = Math.abs(ax) < 0.9 ? -ay : ax;
+    const length = Math.hypot(x, y, z) || 1;
+    x /= length; y /= length; z /= length; w = 0;
+  } else {
+    x = ay * bz - az * by;
+    y = az * bx - ax * bz;
+    z = ax * by - ay * bx;
+    w = 1 + dot;
+    const length = Math.hypot(x, y, z, w);
+    x /= length; y /= length; z /= length; w /= length;
+  }
+  quatToMat(x, y, z, w, out);
+}
+
+/**
+ * @param {Float32Array} points
+ * @param {number} joint
+ * @param {number} left
+ * @param {number} right
+ * @param {number} upward
+ * @param {Float32Array} out
+ */
+function writeBasis(points, joint, left, right, upward, out) {
+  let x0 = points[left * 3] - points[right * 3];
+  let x1 = points[left * 3 + 1] - points[right * 3 + 1];
+  let x2 = points[left * 3 + 2] - points[right * 3 + 2];
+  let y0 = points[upward * 3] - points[joint * 3];
+  let y1 = points[upward * 3 + 1] - points[joint * 3 + 1];
+  let y2 = points[upward * 3 + 2] - points[joint * 3 + 2];
+  const xl = Math.hypot(x0, x1, x2) || 1, yl = Math.hypot(y0, y1, y2) || 1;
+  x0 /= xl; x1 /= xl; x2 /= xl; y0 /= yl; y1 /= yl; y2 /= yl;
+  let z0 = x1 * y2 - x2 * y1, z1 = x2 * y0 - x0 * y2, z2 = x0 * y1 - x1 * y0;
+  const zl = Math.hypot(z0, z1, z2) || 1;
+  z0 /= zl; z1 /= zl; z2 /= zl;
+  x0 = y1 * z2 - y2 * z1; x1 = y2 * z0 - y0 * z2; x2 = y0 * z1 - y1 * z0;
+  out.set([x0, y0, z0, x1, y1, z1, x2, y2, z2]);
+}
+
+/**
+ * 用髋或肩的三点建立关节朝向，使静止坐标系对齐到当前关节。
+ * @param {number} joint
+ * @param {number} left
+ * @param {number} right
+ * @param {number} upward
+ * @param {Float32Array} points
+ */
+function frameJoint(joint, left, right, upward, points) {
+  writeBasis(smpl.restJoints, joint, left, right, upward, matA);
+  writeBasis(points, joint, left, right, upward, matB);
+  matA.set([matA[0], matA[3], matA[6], matA[1], matA[4], matA[7], matA[2], matA[5], matA[8]]);
+  matMul(matB, matA, rotations[joint]);
+}
+
+/**
+ * 单子关节只补摆动，扭转沿用父关节，避免叶子方向翻转。
+ * @param {number} joint
+ * @param {number} child
+ * @param {Float32Array} points
+ */
+function swingJoint(joint, child, points) {
+  const parent = rotations[SMPL_PARENTS[joint]];
+  let rx = smpl.restJoints[child * 3] - smpl.restJoints[joint * 3];
+  let ry = smpl.restJoints[child * 3 + 1] - smpl.restJoints[joint * 3 + 1];
+  let rz = smpl.restJoints[child * 3 + 2] - smpl.restJoints[joint * 3 + 2];
+  const cx = points[child * 3] - points[joint * 3];
+  const cy = points[child * 3 + 1] - points[joint * 3 + 1];
+  const cz = points[child * 3 + 2] - points[joint * 3 + 2];
+  const restLength = Math.hypot(rx, ry, rz), currentLength = Math.hypot(cx, cy, cz);
+  if (restLength < 1e-5 || currentLength < 1e-5) { rotations[joint].set(parent); return; }
+  rx /= restLength; ry /= restLength; rz /= restLength;
+  const lx = parent[0] * cx + parent[3] * cy + parent[6] * cz;
+  const ly = parent[1] * cx + parent[4] * cy + parent[7] * cz;
+  const lz = parent[2] * cx + parent[5] * cy + parent[8] * cz;
+  const localLength = Math.hypot(lx, ly, lz) || 1;
+  rotationBetween(rx, ry, rz, lx / localLength, ly / localLength, lz / localLength, matA);
+  matMul(parent, matA, rotations[joint]);
+}
+
+/**
+ * 由当前关节位置估计 24 个全局旋转。父关节编号始终更小，可以按顺序求解。
+ * @param {Float32Array} points
+ */
+function solveRotations(points) {
+  frameJoint(0, 1, 2, 3, points);
+  for (let joint = 1; joint < 24; joint++) {
+    if (joint === 9) frameJoint(9, 13, 14, 12, points);
+    else if (smpl.children[joint].length === 1) swingJoint(joint, smpl.children[joint][0], points);
+    else rotations[joint].set(rotations[SMPL_PARENTS[joint]]);
+  }
+}
 
 function init3D() {
   renderer = new THREE.WebGLRenderer({canvas,antialias:true,preserveDrawingBuffer:true});
   renderer.setPixelRatio(Math.min(devicePixelRatio,2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.setClearColor('#f3f5f5');
-  scene = new THREE.Scene(); scene.background = new THREE.Color('#f3f5f5');
-  scene.add(new THREE.HemisphereLight(0xffffff,0x8a9b91,2.5));
-  const light = new THREE.DirectionalLight(0xffffff,2.4); light.position.set(3,6,4); scene.add(light);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.setClearColor('#f4f4f4');
+  scene = new THREE.Scene(); scene.background = new THREE.Color('#f4f4f4');
+  scene.add(new THREE.HemisphereLight(0xffffff,0xdfe5e7,1.05));
+  keyLight = new THREE.DirectionalLight(0xffffff,2.15);
+  keyLight.position.set(4,8,3);
+  keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(1024,1024);
+  keyLight.shadow.camera.near = .5;
+  keyLight.shadow.camera.far = 24;
+  keyLight.shadow.camera.left = keyLight.shadow.camera.bottom = -6;
+  keyLight.shadow.camera.right = keyLight.shadow.camera.top = 6;
+  scene.add(keyLight, keyLight.target);
   camera = new THREE.PerspectiveCamera(42,1,0.02,500);
   camera.position.set(3,2,5);
   controls = new OrbitControls(camera,canvas); controls.enableDamping = true;
   controls.minDistance = 1; controls.maxDistance = 80; controls.maxPolarAngle = Math.PI*.91;
   controls.addEventListener('start',()=>{if(!state.playing) draw3D();});
   axes = new THREE.AxesHelper(.65); scene.add(axes);
-  grid = new THREE.GridHelper(20,40,0xa7bab0,0xc8d5ce); scene.add(grid);
-  gtActor = createActor(GT); predActor = createActor(STATIC);
+  grid = new THREE.GridHelper(24,48,0xdcdcdc,0xe8e8e8); scene.add(grid);
+  shadowGround = new THREE.Mesh(new THREE.PlaneGeometry(30,30), new THREE.ShadowMaterial({opacity:.18}));
+  shadowGround.rotation.x = -Math.PI / 2;
+  shadowGround.receiveShadow = true;
+  scene.add(shadowGround);
+  gtActor = createActor(GT_BODY, false); predActor = createActor(PRED_BODY, true);
+  document.querySelector('.gt-label').style.color = '#7f95b8';
+  document.querySelector('.pred-label').style.color = '#c48998';
 }
 
-function createActor(color) {
+/**
+ * 创建一个可蒙皮的 SMPL 身体。重合时让预测略微靠前，避免两个表面闪烁。
+ * @param {string} color
+ * @param {boolean} inFront
+ * @returns {{group: THREE.Group, mesh: THREE.Mesh, material: THREE.MeshStandardMaterial}}
+ */
+function createActor(color, inFront) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(smpl.vertexCount * 3), 3));
+  geometry.setIndex(new THREE.BufferAttribute(smpl.faces.slice(), 1));
+  const material = new THREE.MeshStandardMaterial({color, roughness:.84, metalness:0, polygonOffset:inFront, polygonOffsetFactor:inFront?-2:0, polygonOffsetUnits:inFront?-2:0});
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = true;
+  mesh.frustumCulled = false;
   const group = new THREE.Group();
-  const material = new THREE.MeshStandardMaterial({color,roughness:.68,metalness:0});
-  const spheres = new THREE.InstancedMesh(new THREE.SphereGeometry(1,14,10),material,24);
-  const bones = new THREE.InstancedMesh(new THREE.CylinderGeometry(1,1,1,12),material,23);
-  spheres.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  bones.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  spheres.frustumCulled = false; bones.frustumCulled = false;
-  group.add(spheres,bones); scene.add(group);
-  return {group,spheres,bones,material};
+  group.add(mesh);
+  scene.add(group);
+  return {group, mesh, material};
 }
 
-function updateActor(actor,joints,root) {
-  const points = [];
-  for (let j=0;j<24;j++) {
-    const i=state.frame*72+j*3;
-    tmpA.set(joints[i]+root[0],joints[i+1]+root[1],joints[i+2]+root[2]);
-    points.push(tmpA.clone());
-    const radius = j===15?.085:j===0?.052:.032;
-    tmpScale.setScalar(radius); tmpQuaternion.identity();
-    tmpMatrix.compose(tmpA,tmpQuaternion,tmpScale); actor.spheres.setMatrixAt(j,tmpMatrix);
+/**
+ * 把这一帧的关节平移到根位置，再用 SMPL 权重蒙皮。
+ * @param {{mesh: THREE.Mesh}} actor
+ * @param {Float32Array} joints
+ * @param {Float32Array|number[]} root
+ */
+function updateActor(actor, joints, root) {
+  for (let joint = 0; joint < 24; joint++) {
+    const source = state.frame * 72 + joint * 3;
+    posedJoints[joint * 3] = joints[source] + root[0];
+    posedJoints[joint * 3 + 1] = joints[source + 1] + root[1];
+    posedJoints[joint * 3 + 2] = joints[source + 2] + root[2];
   }
-  for (let j=1;j<24;j++) {
-    const a=points[state.catalogue.parents[j]],b=points[j];
-    tmpA.subVectors(b,a); const length=tmpA.length();
-    tmpQuaternion.setFromUnitVectors(up,tmpA.normalize());
-    tmpB.addVectors(a,b).multiplyScalar(.5); tmpScale.set(.023,length,.023);
-    tmpMatrix.compose(tmpB,tmpQuaternion,tmpScale); actor.bones.setMatrixAt(j-1,tmpMatrix);
+  solveRotations(posedJoints);
+  const positions = actor.mesh.geometry.attributes.position.array;
+  const rest = smpl.restVertices, restJoints = smpl.restJoints;
+  for (let vertex = 0; vertex < smpl.vertexCount; vertex++) {
+    let x = 0, y = 0, z = 0;
+    const rx = rest[vertex * 3], ry = rest[vertex * 3 + 1], rz = rest[vertex * 3 + 2];
+    for (let influence = 0; influence < 4; influence++) {
+      const weight = smpl.influenceWeights[vertex * 4 + influence];
+      if (weight < 1e-4) continue;
+      const joint = smpl.influences[vertex * 4 + influence];
+      matVec(rotations[joint], rx - restJoints[joint * 3], ry - restJoints[joint * 3 + 1], rz - restJoints[joint * 3 + 2], matT);
+      x += weight * (matT[0] + posedJoints[joint * 3]);
+      y += weight * (matT[1] + posedJoints[joint * 3 + 1]);
+      z += weight * (matT[2] + posedJoints[joint * 3 + 2]);
+    }
+    positions[vertex * 3] = x;
+    positions[vertex * 3 + 1] = y;
+    positions[vertex * 3 + 2] = z;
   }
-  actor.spheres.instanceMatrix.needsUpdate=true; actor.bones.instanceMatrix.needsUpdate=true;
+  actor.mesh.geometry.attributes.position.needsUpdate = true;
+  actor.mesh.geometry.computeVertexNormals();
 }
 
 function rootAt(array) {return array.subarray(state.frame*3,state.frame*3+3);}
@@ -113,12 +344,22 @@ function resetCamera() {
 function makeTrails() {
   for(const trail of trails){scene.remove(trail);trail.geometry.dispose();trail.material.dispose();}
   trails=[];
-  for(const [array,color] of [[state.data.gt_root,GT],[currentRoot(),state.catalogue.methods[state.method].color]]) {
+  const floor=(state.clip.metrics[state.method]?.reference_y??state.clip.reference_y)+0.012;
+  for(const [array,color] of [[state.data.gt_root,GT_TRAIL],[currentRoot(),PRED_TRAIL]]) {
+    const positions=new Float32Array(array.length);
+    for(let i=0;i<array.length;i+=3){positions[i]=array[i];positions[i+1]=floor;positions[i+2]=array[i+2];}
     const geometry=new THREE.BufferGeometry();
-    geometry.setAttribute('position',new THREE.BufferAttribute(array,3));
-    const line=new THREE.Line(geometry,new THREE.LineBasicMaterial({color,transparent:true,opacity:.62}));
+    geometry.setAttribute('position',new THREE.BufferAttribute(positions,3));
+    geometry.setDrawRange(0,0);
+    const line=new THREE.Line(geometry,new THREE.LineBasicMaterial({color,transparent:true,opacity:.95}));
     scene.add(line); trails.push(line);
   }
+}
+
+/** 轨迹只画到当前帧，播放时跟着人往前长，往回拖就缩短。 */
+function syncTrails() {
+  const count=state.aligned||state.frame<1?0:state.frame+1;
+  for(const trail of trails)trail.geometry.setDrawRange(0,count);
 }
 function updatePose() {
   if(!state.data) return;
@@ -130,9 +371,13 @@ function updatePose() {
   grid.position.y=state.aligned?state.clip.local_reference_y:referenceY;
   const center=centerAtFrame();
   grid.position.x=Math.round(center.x);grid.position.z=Math.round(center.z);
+  shadowGround.position.copy(grid.position);
+  keyLight.position.set(grid.position.x+4, grid.position.y+8, grid.position.z+3);
+  keyLight.target.position.set(grid.position.x, grid.position.y+1, grid.position.z);
+  keyLight.target.updateMatrixWorld();
   axes.position.set(state.aligned?0:rootAt(state.data.gt_root)[0],grid.position.y+.005,
     state.aligned?0:rootAt(state.data.gt_root)[2]);
-  for(const trail of trails)trail.visible=!state.aligned;
+  syncTrails();
 }
 function draw3D() {
   if(!renderer) return;
@@ -148,7 +393,7 @@ function draw3D() {
     camera.aspect=viewWidth/height;camera.updateProjectionMatrix();
     renderer.setViewport(left,0,viewWidth,height);renderer.setScissor(left,0,viewWidth,height);
     gtActor.group.visible=views===1||v===0;predActor.group.visible=views===1||v===1;
-    trails.forEach((trail,i)=>{trail.visible=!state.aligned&&(views===1||i===v);});
+    trails.forEach((trail,i)=>{trail.visible=!state.aligned&&state.frame>0&&(views===1||i===v);});
     renderer.render(scene,camera);
   }
   renderer.setScissorTest(false);
@@ -308,7 +553,7 @@ function setFrame(frame) {
 function refreshMethod() {
   if(!state.data)return;
   const metrics=state.clip.metrics[state.method],color=state.catalogue.methods[state.method].color;
-  document.documentElement.style.setProperty('--pred',color);predActor.material.color.set(color);
+  document.documentElement.style.setProperty('--pred',color);
   setMetric('rmse',fmt(metrics.rmse),'m');setMetric('endpoint',fmt(metrics.endpoint),'m');
   $('fourth-metric-label').textContent=state.catalogue.vertical_diagnostics?'竖直轨迹 RMSE':'根对齐姿态 MPJPE';
   setMetric('pose-error',state.catalogue.vertical_diagnostics?fmt(metrics.vertical_rmse):(state.clip.pose_mpjpe*100).toFixed(1),state.catalogue.vertical_diagnostics?'m':'cm');
@@ -338,8 +583,8 @@ function updateUrl() {
 }
 function renderClipList() {
   if(!state.catalogue)return;
-  const query=$('search').value.toLowerCase(),person=$('person').value,sort=$('sort').value;
-  const rows=state.catalogue.clips.filter(c=>(!person||c.person===person)&&c.name.toLowerCase().includes(query));
+  const query=$('search').value.toLowerCase(),person=$('person').value,dataset=$('dataset').value,sort=$('sort').value;
+  const rows=state.catalogue.clips.filter(c=>(!dataset||(c.dataset||'GreenOutfit')===dataset)&&(!person||c.person===person)&&c.name.toLowerCase().includes(query));
   if(sort!=='name')rows.sort((a,b)=>(sort==='worst'?-1:1)*(a.metrics[state.method].rmse-b.metrics[state.method].rmse));
   $('count').textContent=`${rows.length} / ${state.catalogue.clips.length}`;
   const list=$('clip-list');list.replaceChildren();
@@ -348,7 +593,7 @@ function renderClipList() {
     const button=document.createElement('button');button.type='button';button.className=`clip-row${clip.id===state.clip?.id?' active':''}`;
     button.dataset.clip=clip.id;button.setAttribute('aria-pressed',String(clip.id===state.clip?.id));
     const label=document.createElement('span'),name=document.createElement('span'),sub=document.createElement('span'),number=document.createElement('span');
-    name.className='name';name.textContent=`${clip.person} / ${clip.action}`;
+    name.className='name';name.textContent=`${clip.dataset||'GreenOutfit'} · ${clip.person} / ${clip.action}`;
     sub.className='sub';sub.textContent=`${clip.name.split('_')[0]} · ${clip.duration.toFixed(1)} s`;
     number.className='number';number.textContent=fmt(clip.metrics[state.method].rmse);label.append(name,sub);button.append(label,number);
     button.title=clip.name;button.onclick=()=>loadClip(clip.id);list.append(button);
@@ -388,7 +633,7 @@ function bindEvents() {
   $('method').onchange=()=>{state.method=$('method').value;refreshMethod();};
   $('foot-metric')?.addEventListener('change',()=>{state.footChart=$('foot-metric').value;refreshMethod();});
   $('error-metric').onchange=()=>{state.chart=$('error-metric').value;updateReadout();drawErrorChart();};
-  for(const id of ['search','person','sort'])$(id).addEventListener(id==='search'?'input':'change',renderClipList);
+  for(const id of ['search','dataset','person','sort'])$(id).addEventListener(id==='search'?'input':'change',renderClipList);
   $('play').onclick=()=>{if(state.frame===state.clip?.frames-1)setFrame(0);setPlaying(!state.playing);};
   $('previous').onclick=()=>{setPlaying(false);setFrame(state.frame-1);};
   $('next').onclick=()=>{setPlaying(false);setFrame(state.frame+1);};
@@ -435,7 +680,9 @@ function animate(now) {
 }
 
 async function main() {
-  icons();bindEvents();init3D();requestAnimationFrame(animate);
+  icons();bindEvents();
+  await loadSmpl();
+  init3D();requestAnimationFrame(animate);
   state.catalogue=await (await fetchChecked('/data/catalogue.json')).json();
   if(state.catalogue.vertical_diagnostics?.fixed_plane){
     const replacements={
@@ -509,9 +756,15 @@ async function main() {
   if(state.catalogue.default_method)state.method=state.catalogue.default_method;
   if(params.has('method')&&state.catalogue.methods[params.get('method')])state.method=params.get('method');
   $('method').value=state.method;
-  const people=[...new Set(state.catalogue.clips.map(c=>c.person))];
+  const datasets=[...new Set(state.catalogue.clips.map(c=>c.dataset||'GreenOutfit'))].sort();
+  const people=[...new Set(state.catalogue.clips.map(c=>c.person))].sort();
+  $('dataset').replaceChildren(new Option('全部数据集',''));
+  for(const label of datasets)$('dataset').add(new Option(label,label));
+  $('person').replaceChildren(new Option('全部人员',''));
   for(const person of people)$('person').add(new Option(person,person));
-  $('dataset-count').textContent=`${state.catalogue.clips.length} clips · ${people.length} people`;
+  const counts=datasets.map(label=>`${label} ${state.catalogue.clips.filter(c=>(c.dataset||'GreenOutfit')===label).length}`).join(' · ');
+  $('dataset-label').textContent=datasets.length>1?'数据集':'数据集';
+  $('dataset-count').textContent=`${state.catalogue.clips.length} clips · ${people.length} people · ${counts}`;
   renderClipList();
   const selected=state.catalogue.clips.find(c=>c.id===params.get('clip')||c.name===params.get('clip'))||state.catalogue.clips[0];
   if(!selected)throw new Error('导出目录没有序列');
