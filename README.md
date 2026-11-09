@@ -17,11 +17,13 @@ cd CLOTHO-mocap
 
 将以下两个 ZIP **直接解压到仓库根目录**，保留内部相对路径。ZIP 另行传输，不存入 Git。
 代码也有配套的 `fgp_realtime_code.zip`，没有 Git 时可先解压代码包。
+可选的离线录制包也解压到仓库根目录，用于 debug 回放。
 
 | 资源包 | 内容 | 用途 |
 | --- | --- | --- |
 | `fgp_realtime_weights.zip` | 两套完整 ONNX 目录、SMPL、物理缓存、carticulate `.pyd/.dll` | 两个入口均需要 |
 | `fgp_realtime_viewers.zip` | `single_studio_exe`、`global_exe`、`michelle_exe`、`ybot_exe` 四套完整运行文件 | 默认单人、GT 对比、Michelle 和 YBot 显示 |
+| `fgp_realtime_offline_data.zip`（可选） | BlueOutfit `session_20261018_152655` 的 `acc.pt/rot.pt/pose.pt/tran.pt` | 直接回放原 debug 脚本默认使用的录制，支持 GT 对比 |
 
 解压后应有：
 
@@ -113,6 +115,22 @@ run_realtime.cmd --port COM6 --mode single_global_ybot
 运行期间不要让别的串口工具占用同一个 COM；首次启动时允许播放器在本机通信。
 
 ## 4. Debug 离线回放
+
+已提供 `fgp_realtime_offline_data.zip`，包含完整的 15,338 帧 IMU 与配对 GT，未截取或修改。
+解压到仓库根目录后，直接运行：
+
+```bat
+run_debug.cmd --offline-dir data/BlueOutfit/session_20261018_152655
+```
+
+按脚本 30 Hz 播放约 8 分 31 秒。检查前 180 帧且不打开 Unity：
+
+```bat
+run_debug.cmd --offline-dir data/BlueOutfit/session_20261018_152655 --headless --fast --max-frames 180
+```
+
+可追加 `--mode single_global_michelle` 或 `--mode single_global_ybot` 切换角色。
+包内的 `OFFLINE_DATA_README.txt` 有完整命令；录制目录内 `offline_bundle.json` 提供文件 SHA256 和张量形状。
 
 复制一段录制到目标机器。最少需要 `acc.pt`、`rot.pt`；如需 GT 对比再复制
 `pose.pt`、`tran.pt`。输入为 30 Hz，已标定至训练坐标系、去除重力的世界加速度（m/s²）
