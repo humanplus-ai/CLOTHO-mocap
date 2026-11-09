@@ -1,0 +1,6 @@
+# Windows x64, Python 3.8: ABI required by carticulate.pyd.
+numpy==1.23.5
+scipy==1.10.1
+osqp==0.6.7.post3
+numpy-quaternion==2023.0.4
+tqdm==4.67.1

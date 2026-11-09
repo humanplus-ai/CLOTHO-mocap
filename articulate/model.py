@@ -27,8 +27,9 @@ class ParametricModel:
         :param vert_mask: List of selected vertex index. None for all vertices.
         :param device: torch.device, cpu or cuda.
         """
-        for _n, _t in dict(int=int, float=float, bool=bool, object=object, str=str, complex=complex, long=int).items():
-            if not hasattr(np, _n):
+        # Legacy SMPL pickles import chumpy, which still uses these NumPy aliases.
+        for _n, _t in dict(int=int, float=float, bool=bool, object=object, str=str, unicode=str, complex=complex, long=int).items():
+            if _n not in np.__dict__:
                 setattr(np, _n, _t)
                 
         with open(official_model_file, 'rb') as f:

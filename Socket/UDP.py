@@ -1189,8 +1189,12 @@ class DataProcessServer_FullBody():
         print('Server start.')
         if run_unity_package:
             print('内置Unity启动中')
-            if self.unity_mode == 'single_global':
-                run_mode3()
+            if self.unity_mode == 'single_global_ybot':
+                self.unity_process = run_mode_single_global_ybot()
+            elif self.unity_mode == 'single_global_michelle':
+                self.unity_process = run_mode_single_global_michelle()
+            elif self.unity_mode == 'single_global':
+                self.unity_process = run_mode_single_global()
             elif self.unity_mode == 'compare_global':
                 run_mode_compare_global()
             elif self.unity_mode == 'twins':
@@ -1317,7 +1321,7 @@ class DataProcessServer_FullBody():
             ','.join(['%g' % v for v in shape]) + '@'
         
 
-        self.conn.send(s.encode('utf8'))  # I use unity3d to read pose and translation for visualization here
+        self.conn.sendall(s.encode('utf8'))  # I use unity3d to read pose and translation for visualization here
 
     def update_data_twins(self, data1,tran1,data2,tran2):
 
@@ -2322,7 +2326,11 @@ class DataProcessServer_8IMU_V3():
         print('Server start.')
         if run_unity_package:
             print('内置Unity启动中')
-            if self.unity_mode == 'single_global':
+            if self.unity_mode == 'single_global_ybot':
+                self.unity_process = run_mode_single_global_ybot()
+            elif self.unity_mode == 'single_global_michelle':
+                self.unity_process = run_mode_single_global_michelle()
+            elif self.unity_mode == 'single_global':
                 run_mode3()
             elif self.unity_mode == 'twins':
                 run_mode2()

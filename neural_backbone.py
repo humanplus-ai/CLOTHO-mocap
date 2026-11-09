@@ -3,6 +3,7 @@
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 def build_sliding_window_attn_mask(T: int, window_size: int, device, dtype=torch.bool):
     """[T,T] bool, True = masked (cannot attend)."""
@@ -136,22 +137,30 @@ class RoPESelfAttention(nn.Module):
         cos, sin = self._get_rope(L, x.device)
         q, k = apply_rope(q, k, cos, sin)
 
-        scale = 1.0 / math.sqrt(self.head_dim)
-        attn = (q @ k.transpose(-2, -1)) * scale  # [B,H,L,L]
-
-        if key_padding_mask is not None:
-            attn = attn.masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
-
+        # Our public masks use True=blocked; SDPA uses True=allowed. Preserve
+        # that API and combine padding with either boolean or additive masks.
+        sdpa_mask = None
         if attn_mask is not None:
             if attn_mask.dtype == torch.bool:
-                attn = attn.masked_fill(attn_mask[None, None, :, :], float("-inf"))
+                sdpa_mask = ~attn_mask
             else:
-                attn = attn + attn_mask[None, None, :, :]
+                sdpa_mask = attn_mask.to(dtype=q.dtype)
+        if key_padding_mask is not None:
+            keep_keys = ~key_padding_mask[:, None, None, :]
+            if sdpa_mask is None:
+                sdpa_mask = keep_keys
+            elif sdpa_mask.dtype == torch.bool:
+                sdpa_mask = sdpa_mask & keep_keys
+            else:
+                sdpa_mask = sdpa_mask.expand(B, 1, L, L).masked_fill(~keep_keys, float("-inf"))
 
-        w = torch.softmax(attn, dim=-1)
-        w = self.drop(w)
-
-        out = w @ v  # [B,H,L,Dh]
+        # Keep the same projections/RoPE/scale and state_dict. SDPA selects an
+        # available fused backend, with a math fallback on unsupported devices.
+        out = F.scaled_dot_product_attention(
+            q, k, v,
+            attn_mask=sdpa_mask,
+            dropout_p=self.drop.p if self.training else 0.0,
+        )
         out = out.transpose(1, 2).contiguous().view(B, L, D)
         out = self.proj(out)
         return out

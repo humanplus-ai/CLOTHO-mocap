@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from .online_guarded import OnlineGuarded
+from .runtime import add_runtime_arguments, configure_runtime, runtime_metadata
 
 
 def _tensor(path):
@@ -24,7 +25,9 @@ def main():
     parser.add_argument("--smpl", type=Path)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--assume-flat-floor", action="store_true", required=True)
+    add_runtime_arguments(parser)
     args = parser.parse_args()
+    configure_runtime(args)
     if args.output.exists():
         raise FileExistsError(f"Choose a new output path: {args.output}")
     pose, acc, rotation = map(_tensor, (args.pose, args.acc, args.rot))
@@ -43,6 +46,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "method": "online_guarded", "fps": tracker.config["fps"], "config": tracker.config,
+        **runtime_metadata(tracker),
         "scoring_start": tracker.config["warmup_frames"],
         "ready": torch.tensor([r["ready"] for r in rows]),
         "invalid_imu_held": torch.tensor([r["invalid_imu_held"] for r in rows]),

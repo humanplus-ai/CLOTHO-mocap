@@ -1,0 +1,9 @@
+# Windows x64, Python 3.9. Install CPU torch separately (install_windows.cmd).
+numpy==1.26.3
+scipy==1.13.1
+numpy-quaternion==2023.0.4
+tqdm==4.67.1
+pygame==2.6.1
+matplotlib==3.9.4
+onnxruntime==1.19.2
+pyserial==3.5

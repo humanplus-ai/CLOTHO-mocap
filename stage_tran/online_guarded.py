@@ -12,6 +12,7 @@ from .load import load_model
 from .pose_packet_guard import InvalidIMUPoseGuard, invalid_imu_packets
 from .smpl import FootGeometry
 from .stream import V3Stream
+from .runtime import place_model
 
 
 ROOT = Path(__file__).resolve().parent
@@ -35,11 +36,17 @@ class OnlineGuarded:
             if actual != expected:
                 raise ValueError(f"Current weight checksum mismatch: {path}")
         self.device = torch.device(device)
+        # Small FK/contact/calibration operations run faster on a single CPU
+        # thread; keep only the large window GRU on the caller's CUDA device.
+        # Thread-count policy belongs to the application, not this library.
+        self.processing_device = torch.device("cpu")
         smpl_model = ROOT.parent / "models" / "SMPL_male.pkl" if smpl_model is None else Path(smpl_model)
-        self.foot = FootGeometry(smpl_model, self.device)
-        model = load_model(ROOT / self.config["base_checkpoint"], self.device)
-        self.stage = V3Stream(model, self.foot.offsets, fps=self.config["fps"], window_len=self.config["window_len"])
-        self.geometry, _ = load_geometry(ROOT / self.config["geometry_checkpoint"], self.device)
+        self.foot = FootGeometry(smpl_model, self.processing_device)
+        model = load_model(ROOT / self.config["base_checkpoint"], self.processing_device)
+        place_model(model, self.device)
+        self.stage = V3Stream(model, self.foot.offsets, fps=self.config["fps"],
+                              window_len=self.config["window_len"], processing_device=self.processing_device)
+        self.geometry, _ = load_geometry(ROOT / self.config["geometry_checkpoint"], self.processing_device)
         self.observer = OnlineFlatPlaneCorrection(
             assume_flat_floor=True, fps=self.config["fps"],
             settings=FlatPlaneSettings(**self.config["observer_settings"]),
@@ -65,7 +72,8 @@ class OnlineGuarded:
         rotation = torch.as_tensor(imu_rotation, dtype=torch.float32, device=self.device)
         if acc.shape != (10, 3) or rotation.shape != (10, 3, 3):
             raise ValueError("Expected world acceleration [10,3] and IMU orientation [10,3,3]")
-        return acc, rotation, bool(invalid_imu_packets(acc[None], rotation[None])[0])
+        checked_acc, checked_rotation = acc.to(self.processing_device), rotation.to(self.processing_device)
+        return acc, rotation, bool(invalid_imu_packets(checked_acc[None], checked_rotation[None])[0])
 
     @torch.inference_mode()
     def step_with_pose_predictor(self, predict_pose, acc_world, imu_rotation):
@@ -77,12 +85,16 @@ class OnlineGuarded:
             pose = self.pose_guard.previous
         else:
             pose, _ = predict_pose(acc, rotation)
-        return self.update(pose, acc_world=acc, imu_rotation=rotation)
+        return self._update_validated(pose, acc, invalid)
 
     @torch.inference_mode()
     def update(self, pose, *, acc_world, imu_rotation):
         acc, _, invalid = self._imu(acc_world, imu_rotation)
-        pose = torch.as_tensor(pose, dtype=torch.float32, device=self.device)
+        return self._update_validated(pose, acc, invalid)
+
+    def _update_validated(self, pose, acc, invalid):
+        pose = torch.as_tensor(pose, dtype=torch.float32, device=self.processing_device)
+        acc = acc.to(self.processing_device)
         if pose.shape != (24, 3, 3):
             raise ValueError("Expected local SMPL rotations [24,3,3]")
         guarded_pose = self.pose_guard.update(pose, invalid=invalid)
