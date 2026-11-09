@@ -1,6 +1,7 @@
 # submission_release/neural_backbone.py - extracted backbone (anonymized public API)
 """Minimal neural backbone for IMU sequence denoising (submission build)."""
 import math
+import time
 import torch
 import torch.nn as nn
 
@@ -424,6 +425,8 @@ class IMUCanonicalization(nn.Module):
 
         self.window_size = int(window_size)
         self._mask_cache = {}
+        self.cuda_graph_enabled = False
+        self._reset_cuda_graph()
 
         # Fuse state tokens and condition tokens
         self.fusion_proj = nn.Linear(self.d_model * 2, self.d_model)
@@ -460,7 +463,7 @@ class IMUCanonicalization(nn.Module):
 
         return m
 
-    def forward(self, x_t_9, x_n_9, vis_ids, mem_pad_mask=None):
+    def _forward_eager(self, x_t_9, x_n_9, vis_ids, mem_pad_mask=None):
         """
         x_t_9:       [B, T, K, 9]
                      In residual denoising, this should be x_noisy_9.
@@ -526,6 +529,106 @@ class IMUCanonicalization(nn.Module):
         return v.view(B, T, K, -1)
 
 # --- BlockNoCond (model.py 1626-1704) ---
+    def enable_cuda_graph(self, enabled=True):
+        self.cuda_graph_enabled = bool(enabled)
+        self._reset_cuda_graph()
+
+    def _reset_cuda_graph(self):
+        self._cuda_graph = None
+        self._cuda_static_inputs = None
+        self._cuda_static_output = None
+        self._cuda_graph_signature = None
+        self.cuda_graph_status = "pending" if getattr(self, 'cuda_graph_enabled', False) else "disabled"
+        self.cuda_graph_replays = 0
+        self.cuda_graph_capture_ms = None
+        self.cuda_graph_fallback_reason = None
+
+    def _apply(self, fn, recurse=True):
+        self._reset_cuda_graph()
+        return super()._apply(fn, recurse=recurse)
+
+    def load_state_dict(self, *args, **kwargs):
+        self._reset_cuda_graph()
+        return super().load_state_dict(*args, **kwargs)
+
+    def _use_eager(self, reason):
+        self._cuda_graph = None
+        self._cuda_static_inputs = None
+        self._cuda_static_output = None
+        self._cuda_graph_signature = None
+        self.cuda_graph_status = "eager"
+        self.cuda_graph_fallback_reason = reason
+        print(f"[FGP CUDA Graph] eager fallback: {reason}")
+
+    @staticmethod
+    def _signature(inputs):
+        metadata = tuple(
+            None if value is None else (tuple(value.shape), value.stride(), value.dtype, value.device)
+            for value in inputs
+        )
+        return (metadata, torch.is_autocast_enabled("cuda"),
+                torch.get_autocast_dtype("cuda"), torch.get_float32_matmul_precision())
+
+    def _capture(self, inputs, signature):
+        started = time.perf_counter()
+        static = tuple(None if value is None else value.detach().clone() for value in inputs)
+        device = inputs[0].device
+        autocast_enabled, autocast_dtype = signature[1:3]
+        with torch.cuda.device(device):
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                with torch.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype,
+                                    cache_enabled=False):
+                    # Populate attention caches and library workspaces before capture.
+                    for _ in range(8):
+                        self._forward_eager(*static)
+            torch.cuda.current_stream(device).wait_stream(stream)
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                with torch.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype,
+                                    cache_enabled=False):
+                    output = self._forward_eager(*static)
+            torch.cuda.synchronize(device)
+        self._cuda_graph = graph
+        self._cuda_static_inputs = static
+        self._cuda_static_output = output
+        self._cuda_graph_signature = signature
+        self.cuda_graph_status = "enabled"
+        self.cuda_graph_capture_ms = (time.perf_counter() - started) * 1000
+        precision = str(autocast_dtype) if autocast_enabled else str(inputs[0].dtype)
+        print(f"[FGP CUDA Graph] enabled: shape={tuple(inputs[0].shape)}, "
+              f"precision={precision}, capture={self.cuda_graph_capture_ms:.0f} ms")
+
+    def forward(self, x_t_9, x_n_9, vis_ids, mem_pad_mask=None):
+        inputs = (x_t_9, x_n_9, vis_ids, mem_pad_mask)
+        if not self.cuda_graph_enabled or self.training or torch.is_grad_enabled() or not torch.is_inference_mode_enabled():
+            return self._forward_eager(*inputs)
+        if self.cuda_graph_status == "eager":
+            return self._forward_eager(*inputs)
+        if x_t_9.device.type != "cuda":
+            self._use_eager(f"device={x_t_9.device.type}")
+            return self._forward_eager(*inputs)
+        signature = self._signature(inputs)
+        if self._cuda_graph is None:
+            try:
+                self._capture(inputs, signature)
+            except RuntimeError as error:
+                self._use_eager(f"capture failed: {error}")
+            if self.cuda_graph_status == "eager":
+                return self._forward_eager(*inputs)
+        elif signature != self._cuda_graph_signature:
+            self._use_eager("input metadata or precision changed")
+            return self._forward_eager(*inputs)
+        for source, destination in zip(inputs, self._cuda_static_inputs):
+            if source is not None:
+                destination.copy_(source)
+        self._cuda_graph.replay()
+        self.cuda_graph_replays += 1
+        # Graph storage is reused; callers may retain an earlier forward result.
+        return self._cuda_static_output.clone()
+
 class SpatioTemporalDiTBlockNoCondTokNoAdaLN(nn.Module):
     """
     Ablation block without token-level condition branch and without AdaLN.

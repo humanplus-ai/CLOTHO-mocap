@@ -1,5 +1,12 @@
 # Foundation Garment Poser (FGP)
 
+统一实时/离线推理入口：请阅读 [README_INFERENCE.md](README_INFERENCE.md)。
+使用 `online_lip_garment.py`，通过 `--trans current|c129` 选择位移处理，
+CUDA Graph 已集成在 FGP、LIP 和 GRU 中，默认实时输入。
+
+Serial receiver integration: see [README_RECEIVER.md](README_RECEIVER.md) for
+garment147/legacy341 launch commands, compatibility and changed files.
+
 基于宽松服装 IMU 的实时全身动作捕捉。FGP 将服装动捕拆成两个阶段：
 
 1. **IMU Canonicalization**：把含噪、可能缺失的宽松服装 IMU，规范化为干净、完整的 10 路紧贴式 IMU。

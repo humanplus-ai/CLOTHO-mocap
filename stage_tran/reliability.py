@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from stage_tran.contact_refiner import contact_features
-from stage_tran.trajectory import decode_world_velocity
+from stage_tran.trajectory import decode_world_velocity, select_foot_contacts
 
 RELIABILITY_FEATURES = 31
 
@@ -128,7 +128,7 @@ def refine_sequence(model, y_hat, rotation, feet, base_features, *, fps):
         from stage_tran.trajectory import ContactCorrection, correct_contact_velocity
 
         velocity = correct_contact_velocity(
-            velocity, y_hat[:, 4:].sigmoid(), feet, fps=fps,
+            velocity, select_foot_contacts(y_hat[:, 4:].sigmoid()), feet, fps=fps,
             settings=ContactCorrection(**pre_correction),
         )
     residual = getattr(model, "velocity_residual", None)

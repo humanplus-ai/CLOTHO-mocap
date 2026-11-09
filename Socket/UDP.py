@@ -1,4 +1,6 @@
 import time
+import subprocess
+from hardware_boot.imu_calibration import world_to_smpl_from_root
 
 import torch
 import socket
@@ -1183,14 +1185,19 @@ class DataProcessServer_FullBody():
 
     def unity_start(self, run_unity_package):
 
+        if not getattr(self, 'unity_enabled', True):
+            return
         server_for_unity = socket(AF_INET, SOCK_STREAM)
+        self.unity_listener = server_for_unity
         server_for_unity.bind(('127.0.0.1', 8888))
         server_for_unity.listen(1)
         print('Server start.')
         if run_unity_package:
             print('内置Unity启动中')
             if self.unity_mode == 'single_global':
-                run_mode3()
+                self.unity_process = run_mode3(
+                    headless=getattr(self, 'unity_headless', False),
+                    log_file=getattr(self, 'unity_log_file', None))
             elif self.unity_mode == 'compare_global':
                 run_mode_compare_global()
             elif self.unity_mode == 'twins':
@@ -1206,7 +1213,36 @@ class DataProcessServer_FullBody():
             # run_mode_up()
         else:
             print('手动启动Unity以开始动作捕捉')
+        server_for_unity.settimeout(getattr(self, 'unity_connect_timeout', None))
+        connect_started = time.monotonic()
+        print(f'Waiting for Unity TCP client on 127.0.0.1:8888; mode={self.unity_mode}. '
+              'If Configuration is shown, click Play to start the Unity scene.', flush=True)
         self.conn, self.addr = server_for_unity.accept()
+        self.unity_connect_seconds = time.monotonic() - connect_started
+        print(f'Unity connected from {self.addr} after {self.unity_connect_seconds:.2f}s', flush=True)
+        self.conn.settimeout(getattr(self, 'unity_connect_timeout', None))
+        server_for_unity.close()
+
+    def close_unity(self):
+        for name in ('conn', 'unity_listener'):
+            connection = getattr(self, name, None)
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                setattr(self, name, None)
+        process = getattr(self, 'unity_process', None)
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            self.unity_process = None
+
     def property(self):
         """
         自定义属性
@@ -1303,21 +1339,21 @@ class DataProcessServer_FullBody():
     
     def update_data_global(self, data,tran,reset_origin=False):
 
-        pose = preprocess(data, self.rotation_type).numpy()
+        pose = preprocess(data, self.rotation_type).detach().cpu().numpy().copy()
         pose = pose.reshape(24,3)
-        # pose[ :, 0] *= -1
-        # pose[ :, 2] *= -1
+        # Match the bundled Unity rig and FGP reference wire convention.
+        pose[:, 0] *= -1
+        pose[:, 2] *= -1
         pose = pose.reshape(-1)
 
 
-        shape = torch.zeros(10).numpy()
-
-        s = ','.join(['%g' % v for v in pose]) + '#' + \
-            ','.join(['%g' % v for v in tran]) + '$' + \
-            ','.join(['%g' % v for v in shape]) + '@'
+        # The supplied Recv1 client uses NE for pose-only packets. Its other
+        # branch expects 6890 vertex errors after $, not ten shape parameters.
+        s = 'NE$' + ','.join(['%g' % v for v in pose]) + '#' + \
+            ','.join(['%g' % v for v in tran]) + '@'
         
 
-        self.conn.send(s.encode('utf8'))  # I use unity3d to read pose and translation for visualization here
+        self.conn.sendall(s.encode('utf8'))
 
     def update_data_twins(self, data1,tran1,data2,tran2):
 
@@ -1650,15 +1686,20 @@ class DataProcessServer_FullBody():
         self.acc_offsets = torch.FloatTensor([[0, 0, 9.8]]).repeat(self.imu_num, 1).unsqueeze(-1)
 
 
-        back_2_smpl = self.config_clothes['root_2_back'].transpose(1, 2).matmul(self.root_2_smpl)
-        imu2smpl = self.init_oris[-1].matmul(back_2_smpl).view(3, 3)
+        root_forward_axis = getattr(self, 'root_forward_axis', None)
+        if root_forward_axis is not None:
+            self.smpl2imu = world_to_smpl_from_root(self.init_oris[-1], root_forward_axis)
+            print(f'[Calibration] Waist IMU local {root_forward_axis} is body forward', flush=True)
+        else:
+            back_2_smpl = self.config_clothes['root_2_back'].transpose(1, 2).matmul(self.root_2_smpl)
+            imu2smpl = self.init_oris[-1].matmul(back_2_smpl).view(3, 3)
 
-        column_y = torch.FloatTensor([[0, 0, 1]])
-        column_z = normalize_tensor(
-            imu2smpl[:, [2]].t() - (column_y * imu2smpl[:, [2]].t()).sum(dim=1, keepdim=True) * column_y)
-        column_x = column_y.cross(column_z, dim=1)
-        imu2smpl = torch.stack((column_x, column_y, column_z), dim=-1).squeeze(0)
-        self.smpl2imu = imu2smpl.t()
+            column_y = torch.FloatTensor([[0, 0, 1]])
+            column_z = normalize_tensor(
+                imu2smpl[:, [2]].t() - (column_y * imu2smpl[:, [2]].t()).sum(dim=1, keepdim=True) * column_y)
+            column_x = column_y.cross(column_z, dim=1)
+            imu2smpl = torch.stack((column_x, column_y, column_z), dim=-1).squeeze(0)
+            self.smpl2imu = imu2smpl.t()
 
         cali_pose_ori = self.cali_pose[[18, 16, 19, 17, 12, 4, 5, 1, 2, 0]]
         device2bone = self.smpl2imu.matmul(self.init_oris).transpose(1, 2).matmul(cali_pose_ori)

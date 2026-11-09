@@ -1,4 +1,4 @@
-"""Frozen inference dimensions; frame rate and window match the V3 checkpoint."""
+"""GRU dimensions and the GlobalPose VRNet stationary-output contract."""
 
 FPS = 30.0
 WINDOW_LEN = 30
@@ -6,16 +6,22 @@ IMU_NUM = 10
 J_REDUCE = (1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 15, 16, 17, 18, 19)
 J_CONTACT = (10, 11)
 N_CONTACT = 2
+J_STATIONARY = (0, 10, 11, 22, 23)
+STATIONARY_NAMES = ("pelvis", "left_foot", "right_foot", "left_hand", "right_hand")
+N_STATIONARY = len(J_STATIONARY)
+FOOT_STATIONARY_INDICES = (1, 2)
 POSE_FEATURE_DIM = 204
 ACC_FEATURE_DIM = 30
 ACC_DELTA_FEATURE_DIM = 30
 INPUT_SIZE = 264
 ACC_SLICE = slice(204, 234)
 ACC_DELTA_SLICE = slice(234, 264)
-OUTPUT_SIZE = 6
+OUTPUT_SIZE = 4 + N_STATIONARY
+LEGACY_OUTPUT_SIZE = 6
 VEL_VERT_SLICE = slice(0, 1)
 VEL_HORIZ_SLICE = slice(1, 4)
-CONTACT_SLICE = slice(4, 6)
+STATIONARY_SLICE = slice(4, OUTPUT_SIZE)
+CONTACT_SLICE = STATIONARY_SLICE
 HIDDEN_DIM = 512
 GRU_LAYERS = 3
 DROPOUT = 0.4

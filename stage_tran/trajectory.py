@@ -59,6 +59,17 @@ def backward_velocity(position: torch.Tensor, fps: float = config.FPS) -> torch.
     )
 
 
+def select_foot_contacts(contact_values: torch.Tensor) -> torch.Tensor:
+    """Select left/right foot values from an explicit two- or five-point layout."""
+    if contact_values.ndim < 1:
+        raise ValueError("Expected contact values with a trailing point dimension")
+    if contact_values.shape[-1] == len(config.J_CONTACT):
+        return contact_values
+    if contact_values.shape[-1] == len(config.J_STATIONARY):
+        return contact_values[..., list(config.FOOT_STATIONARY_INDICES)]
+    raise ValueError("Expected two foot values or five stationary-point values")
+
+
 def correct_contact_velocity(
     velocity: torch.Tensor,
     contact_probability: torch.Tensor,

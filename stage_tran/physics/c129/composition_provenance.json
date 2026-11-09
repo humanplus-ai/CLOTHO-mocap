@@ -1,0 +1,7 @@
+{
+  "parent_export_manifest_sha256": "d8e6c684f8a323b3b45bd2170967181e2e1a2dddf406547e65ab6febfdf65e00",
+  "parent_export_acceptance_sha256": "5a73a38813945af2194de6ef17c9921951715cc723301209100f71dd07756a05",
+  "candidate_config_sha256": "a7c28d30609917220bbc34449c96a83ea3378ed8c9923e3c4baf2b67b67dbce0",
+  "native_repeat_receipt_sha256": "c0e096cc58f12226cf04e00e90bb815bed5a0d1e90e9e1c6e758210da262f743",
+  "deployed": false
+}

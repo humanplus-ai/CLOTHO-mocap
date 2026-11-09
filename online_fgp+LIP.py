@@ -1,203 +1,120 @@
-import sys
+"""Unified live/offline FGP + LIP + Trans inference.
 
-sys.coinit_flags = 0  # 0 means MTA
+online_lip_garment.py selects the garment protocol; all runtime behavior lives here.
+"""
 import argparse
 from collections import deque
-from threading import Thread
-# import onnxruntime as rt
-from Socket.UDP import *
-from Utils import config
-
-from hardware_boot import receive_085_COM
-from hardware_boot.receive_085_COM import *
-from Aplus.tools.pd_controll import FpsController
-from Aplus.tools.dataset_maker import get_time_stamp
-from datetime import datetime, timedelta
+from datetime import datetime
+import json
 import os
+from pathlib import Path
+import queue
+import sys
+import threading
 import time
-import articulate as art
-from Aplus.models import EasyLSTM
 
-# _LIPN_ROOT = os.path.abspath(
-#     os.path.join(os.path.dirname(__file__), "..", "baseline", "LIPN")
-# )
-# if os.path.isdir(_LIPN_ROOT) and _LIPN_ROOT not in sys.path:
-#     sys.path.insert(0, _LIPN_ROOT)
-from PoseReconstruction.LIP_model import BiPoser
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+sys.coinit_flags = 0
+
 import numpy as np
 import torch
-import onnxruntime as rt
-
+import articulate as art
+from Aplus.models import EasyLSTM
+from PoseReconstruction.LIP_model import BiPoser
 from neural_backbone import IMUCanonicalization
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-global BUFFER_SIZE
+from hardware_boot.imu_calibration import ROOT_FORWARD_AXES
 
-global CALIBRATION_DONE
-global my_server
-global i_session
-global imu_order_clothes
-global imu_order_pant
-import logging
-
-logging.basicConfig(level=logging.INFO)
-
-CALIBRATION_DONE = False
-BUFFER_SIZE = 500
-
-clock = Clock()
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-if torch.cuda.is_available():
-    torch.backends.cudnn.benchmark = True
-    # Ampere+：矩阵乘用 TF32，常能明显加速 Transformer 类模型
-    torch.set_float32_matmul_precision("high")
-
-RUNNING = True
-
-DENOISE_ENABLED = True
-DENOISE_WINDOW_SIZE = 30
-# 以下三项仅在 DENOISE_EVERY_FRAME=False 时使用（旧版 chunk/stride 调度）
-DENOISE_CHUNK_SIZE = 4
-DENOISE_STRIDE = 2
-DENOISE_STEPS = 1
-DENOISE_INTERVAL = 1
-DENOISE_EVERY_FRAME = True
-# PyTorch 2.x：首次推理会编译较慢，之后通常更快（与部分动态 shape 不兼容时可关）
-DENOISE_TORCH_COMPILE = False
-DENOISE_OUTPUT_MODE = "causal_ema"
-DENOISE_EMA_ALPHA = 0.08
-DENOISE_ACC_SCALE = 30.0
-# DENOISE_CKPT = r"C:\Users\15482\Desktop\GlobalPose\data\denoised_ckpt\flowdit_ep200_ae30.pth"
-DENOISE_CKPT = 'checkpoints/canonicalization/U100hL7.07h_residual.pth'
-
-# LIP (BiPoser) pose model — matches LIPN 10-IMU denoised checkpoint
+ROOT = Path(__file__).resolve().parent
 LIP_IMU_NUM = 10
 LIP_ACC_SCALE = 30.0
 LIP_NUM_JOINTS = 24
-LIP_CHECKPOINT_PATH = os.path.join(
-    "checkpoints", "LIP", "LIP_10_real_denoised_7.07_10imu_10.pth"
-)
-SMPL_MODEL_FILE = "models/SMPL_male.pkl"
+LIP_CHECKPOINT_PATH = ROOT / "checkpoints/LIP/LIP_10_real_denoised_7.07_10imu_10.pth"
+DENOISE_CKPT = ROOT / "checkpoints/canonicalization/U100hL7.07h_residual.pth"
+SMPL_MODEL_FILE = ROOT / "models/SMPL_male.pkl"
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+CUDA_GRAPH_ENABLED = False
 
-# Current translation mode is calibrated for 30 Hz and a shared flat floor.
-STAGE_TRAN_MODE = "online_guarded"
-STAGE_TRAN_ASSUME_FLAT_FLOOR = True
-STAGE_TRAN_UNITY_OFFSET = (0.0, 1.0, 0.0)
 
-UNITY_DOUBLE_VIEW = True
-PERF_PRINT_ENABLED = True
-
-# 是否同步运行可视化
-ShowRealtimePose = True
-
-# 选择是否从离线 txt 文件读取数据（参考 data_record 保存的格式）
-OFFLINE_MODE = True
-
-OFFLINE_PT = False  # 是否使用离线的 .pt 文件数据进行推理
-
-# 离线数据文件路径，默认使用本脚本创建的 sensor_data.txt
-# OFFLINE_DIR = 'data/W_20260115_gxp/142222_gxp_skipRope'
-OFFLINE_DIR = r'C:\Users\15482\Desktop\ClothData\10IMU\GreenOutfit\G_20260103_zkb\151719_zkb_badminton'
-# 离线读取 .pt 文件开关与路径（已移除，当前仅支持 txt）
-user_name = 'gxx'
-record_id = 1
-motion = 'walk'
-
-data_save_root = f'./data_record/20260106_{user_name}'
-os.makedirs(data_save_root,exist_ok= True)
-# 创建文件夹
-output_dir = os.path.join(data_save_root, f'{record_id}_{user_name}')
-os.makedirs(output_dir,exist_ok= True)
-txt_file_sensor = open(os.path.join(output_dir, "sensor_data.txt"), 'w', encoding='ascii')
-
-def unity_args_setting():
-    parser = argparse.ArgumentParser(description='Visual System')
-
-    parser.add_argument('--mode', default='single', type=str, choices=['single', 'twins','single_global']
-                        , help='single for a model ,twins for two models at the same time')
-
-    parser.add_argument('--skeleton', default='smpl', type=str, choices=['smpl', 'h36m']
-                        , help='The type of skeleton used by your data')
-
-    parser.add_argument('--rotation_type', default='AXIS_ANGLE', type=str,
-                        choices=['AXIS_ANGLE', 'DCM', 'QUATERNION', 'R6D', 'EULER_ANGLE']
-                        , help='Rotation representations. Quaternions are in wxyz. Euler angles are in local XYZ.')
-
-    parser.add_argument('--part', default='body', type=str
-                        ,
-                        choices=['body', 'upper_body', 'lower_body', 'head', 'spine', 'left_hand', 'right_hand',
-                                 'left_leg',
-                                 'right_leg', 'hands']
-                        , help='You can choose the part of visualization')
-
-    parser.add_argument('--fps', default=60, type=int
-                        , help='The frame rate at which the animation is played')
-
-    parser.add_argument('--stage-tran', choices=['online_guarded', 'off'], default=STAGE_TRAN_MODE,
-                        help='Root translation and foot geometry correction mode')
-    # Python 3.8 没有 BooleanOptionalAction，用一对开关保留同样的默认值。
-    parser.add_argument('--stage-tran-flat-floor', dest='stage_tran_flat_floor',
-                        action='store_true',
-                        help='Enable the explicit flat-floor assumption required by online_guarded')
-    parser.add_argument('--no-stage-tran-flat-floor', dest='stage_tran_flat_floor',
-                        action='store_false',
-                        help='Disable the explicit flat-floor assumption')
-    parser.set_defaults(stage_tran_flat_floor=STAGE_TRAN_ASSUME_FLAT_FLOOR)
-
-    args = parser.parse_args()
-
+def unity_args_setting(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--input', choices=('serial', 'offline'), default='serial')
+    parser.add_argument('--protocol', choices=('garment147', 'legacy341'), default='garment147')
+    parser.add_argument('--port', help='Default: automatically find the first CH340')
+    parser.add_argument('--baud', type=int, default=460800)
+    parser.add_argument('--sampling', choices=('latest',), default='latest')
+    parser.add_argument('--upper-link', type=int, choices=(0, 1), default=0)
+    parser.add_argument('--lower-missing-slot', type=int, choices=range(6), default=3)
+    parser.add_argument('--serial-timeout', type=float, default=30.0)
+    parser.add_argument('--serial-stale-timeout', type=float, default=2.0)
+    parser.add_argument('--auto-calibrate', action='store_true')
+    parser.add_argument('--root-forward-axis', choices=ROOT_FORWARD_AXES)
+    parser.add_argument('--offline-path', type=Path,
+                        help='Directory with calibrated acc.pt/rot.pt, recording directory, or raw sensor_data.txt')
+    parser.add_argument('--offline-format', choices=('auto', 'tensor', 'recording', 'raw'), default='auto')
+    parser.add_argument('--trans', choices=('current', 'c129'), default='current')
+    parser.add_argument('--tran-profile', choices=('current', 'fivepoint'), default=None)
+    parser.add_argument('--stage-tran', choices=('online_guarded', 'off'), default='online_guarded')
+    parser.add_argument('--stage-tran-flat-floor', dest='stage_tran_flat_floor', action='store_true')
+    parser.add_argument('--no-stage-tran-flat-floor', dest='stage_tran_flat_floor', action='store_false')
+    parser.set_defaults(stage_tran_flat_floor=True)
+    parser.add_argument('--physics-python', type=Path, help='Python 3.8 executable for c129')
+    parser.add_argument('--print-prob', action='store_true')
+    parser.add_argument('--device', choices=('auto', 'cpu', 'cuda'), default='auto')
+    parser.add_argument('--torch-threads', type=int, default=2)
+    parser.add_argument('--cuda-graph', dest='cuda_graph', action='store_true')
+    parser.add_argument('--no-cuda-graph', dest='cuda_graph', action='store_false')
+    parser.set_defaults(cuda_graph=True)
+    parser.add_argument('--unity', dest='unity', action='store_true')
+    parser.add_argument('--no-unity', dest='unity', action='store_false')
+    parser.set_defaults(unity=True)
+    parser.add_argument('--unity-headless', action='store_true')
+    parser.add_argument('--unity-connect-timeout', type=float, default=120)
+    parser.add_argument('--unity-height-offset', type=float, default=0)
+    parser.add_argument('--fast', action='store_true', help='Offline only: run without 30 Hz pacing')
+    parser.add_argument('--max-frames', type=int, default=0, help='Input frame limit; 0 means unlimited')
+    parser.add_argument('--run-seconds', type=float, default=0)
+    parser.add_argument('--output-dir', type=Path, help='New output directory for predictions and report')
+    parser.add_argument('--record-inputs', action='store_true', help='Save calibrated inputs in bounded chunks')
+    parser.add_argument('--smpl', type=Path, default=SMPL_MODEL_FILE)
+    parser.add_argument('--lip-checkpoint', type=Path, default=LIP_CHECKPOINT_PATH)
+    parser.add_argument('--fgp-checkpoint', type=Path, default=DENOISE_CKPT)
+    args = parser.parse_args(argv)
+    if args.tran_profile is None:
+        args.tran_profile = 'fivepoint' if args.trans == 'c129' else 'current'
+    if args.trans == 'c129' and (args.tran_profile != 'fivepoint' or args.stage_tran == 'off'):
+        parser.error('--trans c129 requires fivepoint and an enabled StageTran')
+    if args.stage_tran == 'off' and args.tran_profile == 'fivepoint':
+        parser.error('--tran-profile fivepoint requires an enabled StageTran')
+    if args.trans == 'current' and args.stage_tran != 'off' and not args.stage_tran_flat_floor:
+        parser.error('Current Trans requires --stage-tran-flat-floor')
+    if args.input == 'offline' and args.offline_path is None:
+        parser.error('--input offline requires --offline-path')
+    if args.input == 'serial' and (args.offline_path is not None or args.fast):
+        parser.error('--offline-path and --fast require --input offline')
+    if args.unity_headless and not args.unity:
+        parser.error('--unity-headless requires Unity to be enabled')
+    for name in ('serial_timeout', 'serial_stale_timeout', 'unity_connect_timeout'):
+        if not np.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
+            parser.error(name + ' must be finite and positive')
+    if not np.isfinite(args.unity_height_offset) or not np.isfinite(args.run_seconds) or args.run_seconds < 0:
+        parser.error('Invalid height offset or run duration')
+    if args.torch_threads < 1 or args.baud <= 0 or args.max_frames < 0:
+        parser.error('Invalid thread count, baud rate or frame limit')
     return args
 
 
-args = unity_args_setting()
-
-
-def data_receive(data_getter, data_buffer, fps=40):
-    from Aplus.tools.pd_controll import FpsController
-    fc = FpsController(set_fps=fps)
-    try:
-        while RUNNING:
-            fc.sleep()
-            data = data_getter()
-            data_buffer.extend(data)
-    except Exception as e:
-        print(str(e))
-def compute_gyro_from_R(
-    R_prev: torch.Tensor,
-    R_cur: torch.Tensor,
-    dt: float,
-    angle_eps: float = 1e-4,
-):
-    """
-    R_prev, R_cur: [N, 3, 3]
-    return w: [N, 3] in rad/s
-    """
-    R_delta = R_prev.transpose(-1, -2).matmul(R_cur)
-    aa = art.math.rotation_matrix_to_axis_angle(R_delta)
-    if angle_eps > 0:
-        aa = torch.where(aa.abs() < angle_eps, torch.zeros_like(aa), aa)
-    w = aa / max(dt, 1e-6)
-    w = torch.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0)
-    # if max(w.view(-1).cpu().numpy())>100:
-    #     print(11)
-    return w.clamp(-60.0, 60.0)
-
-
-def project_to_so3(R: torch.Tensor) -> torch.Tensor:
-    """
-    Project a batch of 3x3 matrices to the nearest SO(3) via SVD.
-    """
-    orig_shape = R.shape
-    R = R.reshape(-1, 3, 3).to(torch.float64)
-    U, _, Vh = torch.linalg.svd(R)
-    R_proj = U @ Vh
-    det = torch.det(R_proj)
-    mask = det < 0
-    if mask.any():
-        U_fix = U.clone()
-        U_fix[mask, :, -1] *= -1
-        R_proj = U_fix @ Vh
-    return R_proj.to(torch.float32).reshape(orig_shape)
+def normalize_rotation_matrix(rotation, check_det=True):
+    # The successful 30 Hz frontend uses CPU SVD for these small matrices.
+    if CUDA_GRAPH_ENABLED and rotation.device.type == 'cuda':
+        matrix = rotation.reshape(-1, 3, 3).cpu()
+        u, _, v = torch.svd(matrix)
+        result = u.bmm(v.transpose(1, 2))
+        if check_det:
+            signs = torch.ones(len(matrix), 3, dtype=matrix.dtype)
+            signs[:, -1] = torch.where(torch.linalg.det(result) < 0, -1.0, 1.0)
+            result = (u * signs[:, None, :]).bmm(v.transpose(1, 2))
+        return result.to(rotation.device).reshape(rotation.shape)
+    return art.math.normalize_rotation_matrix(rotation, check_det=check_det)
 
 
 def load_flowdit(flow_ckpt_path: str) -> IMUCanonicalization:
@@ -217,9 +134,10 @@ def load_flowdit(flow_ckpt_path: str) -> IMUCanonicalization:
             enc_nhead=8
         ).to(device)
 
-    state = torch.load(flow_ckpt_path, map_location="cpu")
+    state = torch.load(flow_ckpt_path, map_location="cpu", weights_only=False)
     state = state["model"] if isinstance(state, dict) and "model" in state else state
     model.load_state_dict(state, strict=True)
+    model.enable_cuda_graph(CUDA_GRAPH_ENABLED)
     return model.to(device).eval()
 
 
@@ -329,7 +247,7 @@ class RealtimeIMUDenoiser:
         alpha = min(max(self.ema_alpha, 0.0), 1.0)
         smoothed_acc = alpha * self.prev_out_acc + (1.0 - alpha) * acc
         smoothed_rot = alpha * self.prev_out_rot + (1.0 - alpha) * rot
-        smoothed_rot = art.math.normalize_rotation_matrix(smoothed_rot)
+        smoothed_rot = normalize_rotation_matrix(smoothed_rot)
 
         self.prev_out_acc = smoothed_acc
         self.prev_out_rot = smoothed_rot
@@ -350,7 +268,7 @@ class RealtimeIMUDenoiser:
         return denoised acc/rot for the latest frame
         """
         acc = acc.detach().to(device=device, dtype=torch.float32)
-        rot = art.math.normalize_rotation_matrix(rot.detach().to(device=device, dtype=torch.float32))
+        rot = normalize_rotation_matrix(rot.detach().to(device=device, dtype=torch.float32))
 
         self.acc_buffer.append(acc)
         self.rot_buffer.append(rot)
@@ -434,53 +352,10 @@ def pose_mat_to_repr(pose_mat: torch.Tensor, rotation_type: str):
         return pose_mat.reshape(-1).cpu().numpy()
 
 
-def send_pose_to_unity(server, data, duplicate_second_actor: bool = False):
-    if not duplicate_second_actor:
-        server.update_data(data)
-        return
-
-    pose = preprocess(data, server.rotation_type)
-    tran = server.get_trans()
-    s = (
-        ','.join(['%g' % v for v in pose]) + '#' +
-        ','.join(['%g' % v for v in tran]) + '$' +
-        ','.join(['%g' % v for v in pose]) + '#' +
-        ','.join(['%g' % v for v in tran]) + '@'
-    )
-    server.conn.send(s.encode('utf8'))
-
-def dynamic_calibration(t_gap=1):
-    while True:
-        time.sleep(1)
-        if CALIBRATION_DONE:
-            my_server.auto_calibrate()
-            # break
-        else:
-            continue
-w_ema = None
-EMA = 0.85
-USE_DYNAMIC_GYRO_DT = False
-GYRO_ANGLE_EPS = 1e-4
-imu_denoiser = None
-fps_print_count = 0
-fps_print_last_time = None
-perf_denoise_ms_accum = 0.0
-perf_pose_ms_accum = 0.0
-FOOT_LOCK_ENABLED = False
-FOOT_LOCK_BLEND = 0.75
-FOOT_LOCK_VEL_THRESH = 0.045
-FOOT_LOCK_HEIGHT_THRESH = 0.06
-FOOT_GROUND_MARGIN = 0.01
-foot_lock_state = None
-lip_pose_predictor = None
-smpl_body_model = None
-stage_tran_predictor = None
-
-
 def pack_lip_imu_frame(acc: torch.Tensor, rot: torch.Tensor, imu_num=LIP_IMU_NUM, acc_scale=LIP_ACC_SCALE):
     """Match LIP offline eval: root-relative acc/rot, acc/scale, rot as r6d."""
     acc = acc.float().clamp(-60.0, 60.0)
-    rot = art.math.normalize_rotation_matrix(rot.float())
+    rot = normalize_rotation_matrix(rot.float())
     acc_rooted = torch.cat([acc[: imu_num - 1] - acc[imu_num - 1], acc[imu_num - 1 :]], dim=0)
     acc_rooted = acc_rooted @ rot[imu_num - 1]
     rot_rooted = torch.cat(
@@ -497,9 +372,14 @@ class RealtimeLIPPredictor:
         self.model = model
         self.imu_num = imu_num
         self.input_dim = imu_num * 9
+        self._graph = None
+        self.cuda_graph_status = 'pending' if CUDA_GRAPH_ENABLED else 'disabled'
         self.reset()
 
     def reset(self):
+        if self._graph is not None:
+            for state, initial in zip(self._graph_states, self._initial_states):
+                state.copy_(initial)
         self.h_s1 = None
         self.c_s1 = None
         self.h_s2 = None
@@ -513,6 +393,17 @@ class RealtimeLIPPredictor:
     @torch.inference_mode()
     def step(self, acc: torch.Tensor, rot: torch.Tensor):
         x = pack_lip_imu_frame(acc, rot, imu_num=self.imu_num).view(1, 1, -1).to(device)
+        if self.cuda_graph_status == 'pending':
+            try:
+                self._capture_graph()
+            except RuntimeError as error:
+                self._graph = None
+                self.cuda_graph_status = 'eager'
+                print(f'[LIP CUDA Graph] eager fallback: {error}', flush=True)
+        if self._graph is not None:
+            self._graph_x.copy_(x)
+            self._graph.replay()
+            return self._graph_pose.clone(), torch.zeros(3, device=device)
         if self.h_s1 is None:
             h_0, c_0 = self._init_lstm_state(self.model.net_s1)
             out_1, self.h_s1, self.c_s1 = self.model.net_s1(x, h_0, c_0)
@@ -527,6 +418,35 @@ class RealtimeLIPPredictor:
         pred_r6d = out_2.squeeze(0).squeeze(0).view(LIP_NUM_JOINTS, 6)
         pose_mat = art.math.r6d_to_rotation_matrix(pred_r6d)
         return pose_mat, torch.zeros(3, device=device)
+    def _capture_graph(self):
+        self._graph_x = torch.zeros(1, 1, self.input_dim, device=device)
+        self._initial_states = [value.detach().clone()
+                                for net in (self.model.net_s1, self.model.net_s2)
+                                for value in self._init_lstm_state(net)]
+        self._graph_states = [value.clone() for value in self._initial_states]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(8):
+                self._graph_forward()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        self._graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._graph):
+            self._graph_pose = self._graph_forward()
+        for state, initial in zip(self._graph_states, self._initial_states):
+            state.copy_(initial)
+        self.cuda_graph_status = 'enabled'
+        print('[LIP CUDA Graph] enabled', flush=True)
+
+    def _graph_forward(self):
+        out1, h1, c1 = self.model.net_s1(self._graph_x, self._graph_states[0], self._graph_states[1])
+        out2, h2, c2 = self.model.net_s2(torch.cat((self._graph_x, out1), dim=-1),
+                                       self._graph_states[2], self._graph_states[3])
+        for state, value in zip(self._graph_states, (h1, c1, h2, c2)):
+            state.copy_(value)
+        return art.math.r6d_to_rotation_matrix(out2.reshape(24, 6))
+
 
 
 def build_lip_model(imu_num=LIP_IMU_NUM):
@@ -554,479 +474,415 @@ def build_lip_model(imu_num=LIP_IMU_NUM):
     return BiPoser(net_s1=model_s1, net_s2=model_s2, export_mode=True).to(device)
 
 
-def reset_foot_lock_state():
-    global foot_lock_state
-    foot_lock_state = {
-        "prev_global_feet": None,
-        "locked_feet": None,
-        "initialized": False,
-    }
+def make_server(args, output):
+    from Socket.UDP import DataProcessServer_FullBody
+    from Utils import config
+    from config import demo_mode
+    upper, lower = config.device_config.jacket_6IMU, config.device_config.pants_5IMU
+    server = DataProcessServer_FullBody(
+        rotation_type='AXIS_ANGLE', part='body', config=[upper, lower],
+        mode=demo_mode.FULL, track_trans=True, run_unity_package=True,
+        physics_optim=False, cali_pose='T', unity_mode='single_global')
+    # Calibration must complete without blocking on a viewer.
+    server.unity_enabled = False
+    server.root_forward_axis = args.root_forward_axis
+    if server.root_forward_axis is None and args.input == 'serial' and args.protocol == 'garment147':
+        server.root_forward_axis = '-z'
+    server.unity_headless = args.unity_headless
+    server.unity_connect_timeout = args.unity_connect_timeout
+    server.unity_log_file = str(output / 'unity_player.log')
+    return server, (upper['imu_order'], lower['imu_order'])
 
 
-@torch.no_grad()
-def stabilize_root_translation(pose_mat: torch.Tensor, tran: torch.Tensor):
-    global foot_lock_state
-
-    if foot_lock_state is None:
-        reset_foot_lock_state()
-
-    if smpl_body_model is None:
-        return tran
-    joint_pos = smpl_body_model.forward_kinematics(
-        pose_mat.unsqueeze(0), tran=tran.unsqueeze(0)
-    )[1][0].detach().cpu()
-    foot_idx = torch.tensor([10, 11], dtype=torch.long)
-    local_feet = joint_pos[foot_idx]
-    tran = tran.detach().cpu().clone()
-    global_feet = local_feet + tran.view(1, 3)
-
-    # Keep the supporting foot close to the ground to reduce hovering.
-    min_foot_y = float(global_feet[:, 1].min().item())
-    if min_foot_y < FOOT_GROUND_MARGIN:
-        tran[1] += FOOT_GROUND_MARGIN - min_foot_y
-        global_feet[:, 1] += FOOT_GROUND_MARGIN - min_foot_y
-
-    state = foot_lock_state
-    if not state["initialized"]:
-        state["prev_global_feet"] = global_feet.clone()
-        state["locked_feet"] = global_feet.clone()
-        state["initialized"] = True
-        return tran
-
-    prev_global_feet = state["prev_global_feet"]
-    locked_feet = state["locked_feet"]
-    foot_speed = torch.norm(global_feet - prev_global_feet, dim=1)
-    foot_height = global_feet[:, 1]
-    contact_mask = (foot_height < FOOT_LOCK_HEIGHT_THRESH) & (foot_speed < FOOT_LOCK_VEL_THRESH)
-
-    if contact_mask.any():
-        drift = global_feet[contact_mask][:, [0, 2]] - locked_feet[contact_mask][:, [0, 2]]
-        drift_mean = drift.mean(dim=0)
-        tran[[0, 2]] -= FOOT_LOCK_BLEND * drift_mean
-        global_feet = local_feet + tran.view(1, 3)
-        global_feet[:, 1] = torch.maximum(global_feet[:, 1], torch.full_like(global_feet[:, 1], FOOT_GROUND_MARGIN))
-
-    locked_feet[contact_mask] = global_feet[contact_mask]
-    locked_feet[~contact_mask] = global_feet[~contact_mask]
-    state["prev_global_feet"] = global_feet.clone()
-    state["locked_feet"] = locked_feet
-    return tran
+def raw_packet(acc, rot):
+    return torch.cat((acc.reshape(-1), rot.reshape(-1))).tolist()
 
 
-def data_transmit(fps=30):
-    global CALIBRATION_DONE
-    global i_session
-    global imu_order_clothes
-    global imu_order_pant
-    global R_prev_cache, last_time_cache
-    global w_ema, imu_denoiser
-    global fps_print_count, fps_print_last_time
-    global perf_denoise_ms_accum, perf_pose_ms_accum, lip_pose_predictor
-    if stage_tran_predictor is not None and fps != stage_tran_predictor.config["fps"]:
-        raise ValueError("online_guarded requires 30 Hz pose/IMU frames")
-    fc = FpsController(set_fps=fps)
-    # 如果使用离线文件，先读取全部行，否则等待传感器数据
-    if OFFLINE_MODE:
-        offline_path = os.path.join(OFFLINE_DIR, "sensor_data.txt")
-        print(f"使用离线 txt 数据文件: {offline_path}")
-        if not os.path.exists(offline_path):
-            raise FileNotFoundError(f"离线数据文件不存在: {offline_path}")
-        with open(offline_path, 'r', encoding='ascii') as f:
-            offline_lines = f.readlines()
-        if len(offline_lines) < 1:
-            raise ValueError("离线数据文件为空")
-        line_idx = 0
-        print('已加载离线数据, 接下来进行校准数据采集, 请输入任意字符开始')
-    else:
-        # 等待数据接收
-        while RUNNING:
-            time.sleep(2)
-            # print('已接收衣服数据app:', len(receive_bleak_085.data_up_buffer))
-            # print('已接收裤子数据app:', len(receive_bleak_085.data_down_buffer))
-            if len(receive_085_COM.data_up_buffer) < 2:
-                print('\r', '等待接收衣服数据...', end='')
-                continue
-            if len(receive_085_COM.data_down_buffer) < 2:
-                print('\r', '等待接收裤子数据...', end='')
-                continue
-            else:
-                break
-        input('数据接收成功, 接下来进行校准数据采集, 请输入任意字符开始')
-    # 校准前倒计时3秒
-    # for i in range(3):
-    #     time.sleep(1)
-    #     print(3 - i)
-    frame_idx_pt = 0
-    tran0 = None
-    stage_tran_status = None
-    while RUNNING:
-        # time.sleep(1 / fps)
-        fc.sleep()
-        
+def calibrate_packet(server, values):
+    calibrated = torch.as_tensor(server.calibrate(values, acc_scale=30), dtype=torch.float32)
+    return calibrated[:30].reshape(10, 3) * 30, calibrated[30:].reshape(10, 3, 3)
 
-        if CALIBRATION_DONE == False:
-            # input('接下来请按任意键开始姿态校准')
-            print('请保持站立')
-            for i in range(5):
-                time.sleep(1)
-                print(3 - i)
 
-            print('校准数据采集完成!上传中...')
-            # 读取数据 重新排序 拼接（仅支持 txt 离线）
-            if OFFLINE_MODE:
-                # 离线 txt 每行格式: timestamp, accs(N*3), oris(N*9)
-                # 取最后60帧平均作为t-pose
-                recent_lines = offline_lines[:60]
-                vals = []
-                for ln in recent_lines:
-                    parts = ln.strip().split(',')
-                    if len(parts) < 2:
-                        continue
-                    nums = [float(x) for x in parts[1:] if x != '']
-                    vals.append(nums)
-                arr = np.array(vals)  # [M, N*12]
-                N = 11
-                acc_all = arr[:, : N * 3].reshape(-1, N, 3)[:, [0,1,2,3,4,6,7,8,9,10],:]  # [M,N,3]
-                oris_all = arr[:, N * 3: N * 3 + N * 9].reshape(-1, N, 3, 3)[:, [0,1,2,3,4,6,7,8,9,10],:]  # [M,N,3,3]
-                tpose_acc = torch.FloatTensor(acc_all.mean(axis=0))  # [N,3]
-                tpose_oris = torch.FloatTensor(oris_all.mean(axis=0))  # [N,3,3]
-                tpose_acc = tpose_acc.reshape(-1)
-                tpose_oris = tpose_oris.reshape(-1)
-                tpose_data = np.array(torch.cat([tpose_acc, tpose_oris], dim=0)).tolist()
-            else:
-                tpose_data_clothes = np.array(receive_085_COM.data_up_buffer)[-60:].reshape(-1, 6, 7)[:, imu_order_clothes,
-                                     :].mean(axis=0)
-                tpose_data_pant = np.array(receive_085_COM.data_down_buffer)[-60:].reshape(-1, 5, 7)[:, imu_order_pant,
-                                  :].mean(axis=0)
-                tpose_data = np.concatenate([tpose_data_clothes, tpose_data_pant], axis=0)
-                # print(tpose_data.shape)
-                tpose_acc = torch.FloatTensor(tpose_data[:, 0:3])
-                tpose_q = torch.FloatTensor(tpose_data[:, 3:7])
-                tpose_oris = quaternion_to_rotation_matrix(tpose_q)
+def save_calibration(server, output):
+    torch.save(dict(smpl2imu=server.smpl2imu, device2bone=server.device2bone,
+                    root_forward_axis=server.root_forward_axis), output / 'calibration.pt')
 
-                tpose_acc = tpose_acc.reshape(-1)
-                tpose_oris = tpose_oris.reshape(-1)
 
-                tpose_data = np.array(torch.cat([tpose_acc, tpose_oris], dim=0)).tolist()
+class SerialSource:
+    def __init__(self, args, server, orders, output):
+        from hardware_boot import receive_085_COM as receiver
+        self.receiver, self.args, self.server = receiver, args, server
+        self.orders, self.output = orders, output
+        self.manager = receiver.MultiPortManager(args.upper_link, args.lower_missing_slot,
+                                                protocol=args.protocol, sampling=args.sampling)
 
-            # ------------添加calibration数据传输代码-------------
-            print('校准数据设置中')
-            # my_server.set_calibrate_data(tpose_data)
-            print(len(tpose_data))
-            my_server.set_calibrate_data(tpose_data)
-            torch.save(
-                {
-                    "tpose_acc": tpose_acc.cpu(),      # [N,3]
-                    "tpose_oris": tpose_oris.cpu(),    # [N,3,3]
-                },
-                os.path.join(output_dir, "tpose_data.pt"),
-            )
-            torch.save(my_server.smpl2imu, os.path.join(output_dir, "smpl2imu.pt"))
-            torch.save(my_server.device2bone, os.path.join(output_dir, "device2bone.pt"))
-            print('保存calibration参数')
+    def prepare(self):
+        self.receiver.reset_buffers()
+        if not self.manager.connect_devices(port=self.args.port, baudrate=self.args.baud):
+            raise RuntimeError('Cannot open receiver; check CH340, port and other serial programs')
+        self.receiver.start_data_threads(self.manager, self.receiver.data_up_buffer, self.receiver.data_down_buffer)
+        deadline = time.monotonic() + self.args.serial_timeout
+        while self.receiver.get_latest_pair() is None:
+            self.manager.check_health(stale_timeout=None)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('No complete upper/lower garment data received')
+            time.sleep(.05)
+        if not self.args.auto_calibrate:
+            input('Stand in the calibration pose, then press Enter: ')
+        for remaining in range(5, 0, -1):
+            self.manager.check_health(self.args.serial_stale_timeout)
+            print(f'Keep standing still: {remaining}', flush=True)
+            time.sleep(1)
+        self.manager.check_health(self.args.serial_stale_timeout)
+        packet = self.receiver.calibration_data(*self.orders)
+        acceleration = torch.as_tensor(packet[:, :3], dtype=torch.float32)
+        rotation = art.math.quaternion_to_rotation_matrix(torch.as_tensor(packet[:, 3:7], dtype=torch.float32))
+        self.server.set_calibrate_data(raw_packet(acceleration, rotation))
+        save_calibration(self.server, self.output)
 
-            # -------------------------------------------------
-            CALIBRATION_DONE = True
-            record_begin_t = time.time()
-            if lip_pose_predictor is not None:
-                lip_pose_predictor.reset()
-            if stage_tran_predictor is not None:
-                stage_tran_predictor.reset()
-            stage_tran_status = None
-            tran0 = None
-            reset_foot_lock_state()
-            R_prev_cache = None
-            last_time_cache = None
-            w_ema = None
-            fps_print_count = 0
-            fps_print_last_time = time.time()
-            perf_denoise_ms_accum = 0.0
-            perf_pose_ms_accum = 0.0
-            if imu_denoiser is not None:
-                imu_denoiser.reset()
-            print("[LIP] LSTM state reset.")
-            # 开始上传实时数据
+    def sample(self, index):
+        self.manager.check_health(self.args.serial_stale_timeout)
+        pair = self.receiver.get_latest_pair()
+        if pair is None:
+            raise RuntimeError('Garment buffers became empty')
+        packet = np.concatenate((pair[0][self.orders[0]], pair[1][self.orders[1]]), axis=0)
+        acceleration = torch.as_tensor(packet[:, :3], dtype=torch.float32)
+        rotation = art.math.quaternion_to_rotation_matrix(torch.as_tensor(packet[:, 3:7], dtype=torch.float32))
+        return calibrate_packet(self.server, raw_packet(acceleration, rotation))
+
+    def close(self):
+        self.manager.close_all()
+
+
+class OfflineSource:
+    """Read already calibrated tensors or apply the original raw-text calibration."""
+    def __init__(self, args, server, orders, output):
+        self.args, self.server, self.output = args, server, output
+        self.path = args.offline_path.resolve()
+        self.raw = None
+
+    def prepare(self):
+        path, kind = self.path, self.args.offline_format
+        if kind == 'auto':
+            kind = ('raw' if path.is_file() else 'recording'
+                    if (path / 'metadata.json').is_file() or (path / 'report.json').is_file() else 'tensor')
+        if kind == 'tensor':
+            self.acc = torch.load(path / 'acc.pt', map_location='cpu', weights_only=False).float()
+            self.rot = torch.load(path / 'rot.pt', map_location='cpu', weights_only=False).float()
+            if self.acc.ndim == 4 and self.acc.shape[-1] == 1:
+                self.acc = self.acc.squeeze(-1)
+            if self.acc.shape[1] == 11:
+                self.acc, self.rot = self.acc[:, [0,1,2,3,4,6,7,8,9,10]], self.rot[:, [0,1,2,3,4,6,7,8,9,10]]
+        elif kind == 'recording':
+            original = (path / 'metadata.json').is_file()
+            metadata = json.loads((path / ('metadata.json' if original else 'report.json')).read_text(encoding='utf-8'))
+            if metadata.get('fps') != 30 or (original and metadata.get('format') != 'garment_model_inputs'):
+                raise ValueError('Expected a 30 Hz garment_model_inputs recording')
+            arrays, segments = [], []
+            for name in metadata['chunks' if original else 'input_chunks']:
+                chunk = (path / name).resolve()
+                if not chunk.is_relative_to(path):
+                    raise ValueError('Recording chunk must be inside the recording directory')
+                with np.load(chunk, allow_pickle=False) as data:
+                    if original:
+                        arrays.append(data['calibrated'].copy())
+                    else:
+                        arrays.append(np.concatenate((data['acc'].reshape(-1, 30),
+                                                      data['rot'].reshape(-1, 90)), axis=1))
+                    segments.append(data['segment_id'].copy())
+            if not arrays:
+                raise ValueError('Recording has no input chunks; record with --record-inputs')
+            values = torch.as_tensor(np.concatenate(arrays), dtype=torch.float32)
+            self.segments = np.concatenate(segments)
+            self.acc = values[:, :30].reshape(-1, 10, 3) * (30 if original else 1)
+            self.rot = values[:, 30:].reshape(-1, 10, 3, 3)
         else:
-            if OFFLINE_MODE:
-                # 从离线 txt 读取每行数据
-                if line_idx >= len(offline_lines):
-                    print('\n已到达离线数据末尾，停止运行')
-                    return
-                parts = offline_lines[line_idx].strip().split(',')
-                nums = [float(x) for x in parts[1:] if x != '']
-                data = nums  # accs + oris flattened
-                line_idx += 1
+            if path.is_dir():
+                path = path / 'sensor_data.txt'
+            values = []
+            for line in path.read_text(encoding='utf-8-sig').splitlines():
+                if line.strip():
+                    values.append([float(v) for v in line.strip().split(',')[1:] if v.strip()])
+            raw = torch.tensor(values, dtype=torch.float32)
+            if raw.ndim != 2 or raw.shape[1] not in (120, 132):
+                raise ValueError('Raw text rows must contain timestamp + 10/11 IMU acceleration and rotation values')
+            count = raw.shape[1] // 12
+            self.acc = raw[:, :count*3].reshape(-1, count, 3)
+            self.rot = raw[:, count*3:].reshape(-1, count, 3, 3)
+            if count == 11:
+                self.acc, self.rot = self.acc[:, [0,1,2,3,4,6,7,8,9,10]], self.rot[:, [0,1,2,3,4,6,7,8,9,10]]
+            self.raw = True
+        count = len(self.acc)
+        if count == 0 or self.acc.shape != (count, 10, 3) or self.rot.shape != (count, 10, 3, 3):
+            raise ValueError('Expected nonempty aligned acc [T,10,3] and rot [T,10,3,3]')
+        if not torch.isfinite(self.acc).all() or not torch.isfinite(self.rot).all():
+            raise ValueError('Offline inputs contain nonfinite values')
+        if not hasattr(self, 'segments'):
+            self.segments = np.zeros(count, dtype=np.int64)
+        if self.segments.shape != (count,):
+            raise ValueError('Recording segments must align with every input frame')
+        if self.raw:
+            self.server.set_calibrate_data(raw_packet(self.acc[:60].mean(0), self.rot[:60].mean(0)))
+            save_calibration(self.server, self.output)
+        print(f'Offline source: {count} frames, {kind}, 30 Hz', flush=True)
 
-            else:
-                now_t = time.time()
-                data_clothes = receive_085_COM.data_up_buffer[-1].reshape(6, 7)[imu_order_clothes]
-                data_pant = receive_085_COM.data_down_buffer[-1].reshape(5, 7)[imu_order_pant]
-                data = np.concatenate([data_clothes, data_pant], axis=0)
-                # for i, row in enumerate(data):
-                #     print(f'Sensor {i + 1}: ' + ' | '.join(f'{x:.4f}' for x in row))
-                accs = torch.FloatTensor(data[:, 0:3])
-                q = torch.FloatTensor(data[:, 3:7])
-                oris = quaternion_to_rotation_matrix(q)
+    def sample(self, index):
+        if index >= len(self.acc):
+            raise StopIteration
+        if self.raw:
+            return calibrate_packet(self.server, raw_packet(self.acc[index], self.rot[index]))
+        return self.acc[index], self.rot[index]
 
-                # print(oris[:4])
-                # print('++++++++++++++')
-                # print(q)
-                accs = accs.view(-1)
-                oris = oris.view(-1)
-
-                data = np.array(torch.cat([accs, oris], dim=0)).tolist()
-                last_time_cache = now_t
-
-            latest_time = get_time_stamp()
-            sensor_data = latest_time + ','
-            for d in data:
-                sensor_data += str(d) + ','
-            sensor_data = sensor_data[:-1]
-            sensor_data += '\n'
-
-            # txt_file_sensor.write(sensor_data)
-            # txt_file_sensor.flush()
-
-            # -------------------------
-            # LIP 推理缓存
-            # -------------------------
-            # R_prev_cache = None
-            # last_time_cache = None
-
-            # ------------添加数据实时传输代码-------------
-            if ShowRealtimePose:
-
-                # ===========================
-                # LIP realtime inference
-                # ===========================
-                if "R_prev_cache" not in globals():
-                    R_prev_cache = None
-                    last_time_cache = None
+    def close(self):
+        pass
 
 
+class PredictionWriter:
+    """Bound memory during long live sessions; commit outputs in 300-frame chunks."""
+    def __init__(self, output, record_inputs=False):
+        self.output, self.record_inputs = output, record_inputs
+        self.rows, self.inputs, self.chunks, self.input_chunks = [], [], [], []
+        self.count = 0
 
-                # 对输入数据执行校准（离线 txt 与在线均需校准）
-                
-                if OFFLINE_PT:
-                    index = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10]
-                    index = [0, 1, 2, 3, 4, 5,6,7,8,9]
-                    # 流式读取 acc.pt 和 rot.pt，每次只取一帧
-                    if "acc_pt_data" not in globals():
-                        acc_pt_data = torch.load(os.path.join(OFFLINE_DIR, "acc_denoised_10.pt"))[:, index]
-                        rot_pt_data = torch.load(os.path.join(OFFLINE_DIR, "rot_denoised_10.pt"))[:, index]
-                        
-                    N_frame = acc_pt_data.shape[0]
-                    if frame_idx_pt >= N_frame:
-                        print("\n已到达离线.pt数据末尾，停止运行")
-                        return
-                    acc = acc_pt_data[frame_idx_pt]
-                    rot = rot_pt_data[frame_idx_pt]
-                    frame_idx_pt += 1
-                    print(f'使用离线 pt 数据帧 {frame_idx_pt}/{N_frame}', end='\r')
+    def add_input(self, index, acc, rot, segment=0):
+        if self.record_inputs:
+            self.inputs.append((index, acc.numpy().copy(), rot.numpy().copy(), segment))
+            if len(self.inputs) >= 300:
+                self.flush_inputs()
 
-                    acc_pose = acc.to(device=device, dtype=torch.float32).view(10, 3)
-                    # Preserve missing zero rotations for the packet guard.
-                    rot_pose = rot.to(device=device, dtype=torch.float32).view(10, 3, 3)
-                else:
-                    # 你的 reorder 逻辑保留
-                    if len(data)==132:
-                        data0 = np.concatenate([data[:5*3], data[6*3:11*3],
-                                            data[11*3:11*3+5*9], data[11*3+6*9:]], axis=0)
-                    else:
-                        data0 = data
-                    data = my_server.calibrate(data0, acc_scale = 30)
-                    data_auto = my_server.calibrate_auto(data0, acc_scale = 30)
+    def flush_inputs(self):
+        if self.inputs:
+            name = f'inputs_{len(self.input_chunks):06d}.npz'
+            np.savez(self.output / name, source_frame=[r[0] for r in self.inputs],
+                     segment_id=[r[3] for r in self.inputs],
+                     acc=np.stack([r[1] for r in self.inputs]), rot=np.stack([r[2] for r in self.inputs]))
+            self.input_chunks.append(name)
+            self.inputs.clear()
 
-                    acc = torch.tensor(data[:10*3], dtype=torch.float32, device=device).view(10, 3)*30
-                    rot = torch.tensor(data[10*3:], dtype=torch.float32, device=device).view(10, 3, 3)
-                    # rot = art.math.normalize_rotation_matrix(rot)
-                    # if max(acc.view(-1).cpu().numpy())>50:
-                    #     print(11)
-                    if imu_denoiser is not None:
-                        denoise_t0 = time.perf_counter()
-                        acc, rot = imu_denoiser.step(acc, rot)
-                        perf_denoise_ms_accum += (time.perf_counter() - denoise_t0) * 1000.0
-                        if len(imu_denoiser.acc_buffer) < imu_denoiser.window_size:
-                            continue
+    def add(self, index, result, frontend_ms, physics_ms):
+        self.rows.append(dict(source_frame=index, pose=result['pose'].cpu().numpy().copy(),
+                              segment_id=result.get('segment_id', 0),
+                              translation=result['translation'].cpu().numpy().copy(),
+                              stationary_prob=result['stationary_prob'].cpu().numpy().copy(),
+                              ready=result['ready'], status=result['diagnostics']['status'],
+                              frontend_ms=frontend_ms, physics_ms=physics_ms))
+        self.count += 1
+        if len(self.rows) >= 300:
+            self.flush()
 
-                    acc_pose = acc.view(10, 3)
-                    rot_pose = rot.view(10, 3, 3)
+    def flush(self):
+        if self.rows:
+            name = f'predictions_{len(self.chunks):06d}.npz'
+            np.savez_compressed(self.output / name, **{key: np.asarray([r[key] for r in self.rows]) for key in self.rows[0]})
+            self.chunks.append(name)
+            self.rows.clear()
 
-                if lip_pose_predictor is None:
-                    continue
-
-                pose_t0 = time.perf_counter()
-                if stage_tran_predictor is not None:
-                    stage_result = stage_tran_predictor.step_with_pose_predictor(
-                        lip_pose_predictor.step, acc_pose, rot_pose,
-                    )
-                    pose_mat = stage_result["pose"]
-                    tran = stage_result["translation"]
-                    status = stage_result["diagnostics"]["status"]
-                    if status != stage_tran_status:
-                        print(f"\n[StageTran online_guarded] {status}")
-                        stage_tran_status = status
-                else:
-                    pose_mat, tran = lip_pose_predictor.step(acc_pose, rot_pose)
-                pose_mat = pose_mat.detach().cpu()
-                tran = tran.detach().cpu()
-                perf_pose_ms_accum += (time.perf_counter() - pose_t0) * 1000.0
-                if tran0 is None:
-                    tran0 = tran
-                # pose_mat = pose_mat.detach().cpu()
-                # pose_aa = art.math.rotation_matrix_to_axis_angle(pose_mat)
-                # ✅ 把 pose_mat 转成 preprocess能吃的格式
-                pose_repr = pose_mat_to_repr(pose_mat, my_server.rotation_type)
-                if stage_tran_predictor is None:
-                    pose_repr[45:48] =torch.tensor([0,0,0])
-                    pose_repr[36:39] =torch.tensor([0,0,0])
-                
- 
-                # my_server.operator(data_auto)
-                # data_feed = my_server.to_predict_data()
-                # result = i_session.run(output_names=None, input_feed=data_feed)
-                # pose_baselne = my_server.predict_result(result)
-
-                # ✅ 用你原来的 update_data，保持 UDP/Unity 不变
-                try:
-                    if hasattr(my_server, 'conn') and my_server.conn is not None:
-                        if FOOT_LOCK_ENABLED and stage_tran_predictor is None:
-                            tran = stabilize_root_translation(pose_mat, tran)
-                        if args.mode == 'single_global':
-                            display_tran = tran.clone()
-                            if stage_tran_predictor is not None:
-                                display_tran += display_tran.new_tensor(STAGE_TRAN_UNITY_OFFSET)
-                            else:
-                                display_tran[2] *= 0.7
-                                display_tran[1] += 1
-                            my_server.update_data_global(pose_repr, display_tran)
-                        elif args.mode == 'single_local':
-                            tran = torch.tensor([0,0,0],dtype=pose_repr.dtype)
-                            my_server.update_data_twins(pose_repr, tran, pose_repr,tran)
-                        # elif args.mode == 'twins':
-                        #     tran = torch.tensor([0,0,0],dtype=pose_repr.dtype)
-                        #     my_server.update_data_twins(pose_repr, tran, pose_baselne ,tran)
-                            
-                        fps_print_count += 1
-                        now_fps_time = time.time()
-                        if fps_print_last_time is None:
-                            fps_print_last_time = now_fps_time
-                        elapsed = now_fps_time - fps_print_last_time
-                        if PERF_PRINT_ENABLED and elapsed >= 1.0:
-                            fps_val = fps_print_count / max(elapsed, 1e-6)
-                            denoise_ms = perf_denoise_ms_accum / max(fps_print_count, 1)
-                            pose_ms = perf_pose_ms_accum / max(fps_print_count, 1)
-                            print(
-                                f"\rFPS: {fps_val:.2f} | denoise: {denoise_ms:.2f} ms | pose: {pose_ms:.2f} ms",
-                                end=''
-                            )
-                            fps_print_count = 0
-                            fps_print_last_time = now_fps_time
-                            perf_denoise_ms_accum = 0.0
-                            perf_pose_ms_accum = 0.0
-                    else:
-                        pass
-                except Exception as e:
-                    print(f"update_data 发生错误: {e}")
-            # -----------------------------------------
-            
-            
+    def close(self):
+        self.flush()
+        self.flush_inputs()
 
 
-
-if __name__ == "__main__":
-
-    providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
-    # args.mode = 'twins'
-    args.mode = 'single_global'
-    # args.mode = 'single_local'
-    # args.mode = 'twins'
-    
-    
-    lip_ckpt = os.path.abspath(LIP_CHECKPOINT_PATH)
-    if not os.path.exists(lip_ckpt):
-        raise FileNotFoundError(f"LIP checkpoint not found: {lip_ckpt}")
-
-    lip_net = build_lip_model(LIP_IMU_NUM)
-    lip_net.restore(lip_ckpt)
-    lip_net.eval()
-    lip_pose_predictor = RealtimeLIPPredictor(lip_net, imu_num=LIP_IMU_NUM)
-
-    if args.stage_tran == "online_guarded":
+def load_models(args):
+    lip_model = build_lip_model()
+    state = torch.load(args.lip_checkpoint, map_location='cpu', weights_only=False)
+    lip_model.load_state_dict(state['model'], strict=True)
+    lip = RealtimeLIPPredictor(lip_model.eval())
+    denoiser = RealtimeIMUDenoiser(str(args.fgp_checkpoint), window_size=30, steps=1,
+                                  output_mode='causal_ema', ema_alpha=.08, use_fp16=device.type == 'cuda',
+                                  every_frame=True, torch_compile=False)
+    stage = None
+    if args.stage_tran != 'off':
         from stage_tran import OnlineGuarded
-
-        stage_tran_predictor = OnlineGuarded(
-            SMPL_MODEL_FILE, assume_flat_floor=args.stage_tran_flat_floor, device=device,
-        )
-        print("[StageTran] online_guarded enabled: 30 Hz, 29-frame warmup, flat floor")
-
-    smpl_path = os.path.abspath(SMPL_MODEL_FILE)
-    if os.path.exists(smpl_path):
-        smpl_body_model = art.ParametricModel(smpl_path, device=device)
-    else:
-        smpl_body_model = None
-        print(f"[LIP] SMPL model not found (foot lock needs it): {smpl_path}")
-    print(f"[LIP] loaded checkpoint: {lip_ckpt}")
-
-    device_config_clothes = config.device_config.jacket_6IMU
-    imu_order_clothes = device_config_clothes['imu_order']
-
-    device_config_pant = config.device_config.pants_5IMU
-    imu_order_pant = device_config_pant['imu_order']
-    beta = [1.23633747e+00, -7.79002046e-02, 1.39674025e-01, -6.36826841e-01,
-            -1.84661462e-01, 7.05933973e-01, 6.46934647e-02, 1.38463431e-01,
-            -6.61722247e-02, 2.84141800e-05]
-    my_server = DataProcessServer_FullBody(rotation_type=args.rotation_type, part=args.part,
-                                           config=[device_config_clothes, device_config_pant], mode=demo_mode.FULL,
-                                           track_trans=True,
-                                           calibration_session=None, run_unity_package=True,
-                                           physics_optim=False,
-                                           cali_pose='T', beta=beta,unity_mode=args.mode)
-
-    if DENOISE_ENABLED:
-        if os.path.exists(DENOISE_CKPT):
-            imu_denoiser = RealtimeIMUDenoiser(
-                ckpt_path=DENOISE_CKPT,
-                window_size=DENOISE_WINDOW_SIZE,
-                chunk_size=DENOISE_CHUNK_SIZE,
-                stride=DENOISE_STRIDE,
-                steps=DENOISE_STEPS,
-                interval=DENOISE_INTERVAL,
-                output_mode=DENOISE_OUTPUT_MODE,
-                ema_alpha=DENOISE_EMA_ALPHA,
-                acc_scale=DENOISE_ACC_SCALE,
-                use_fp16=(device.type == "cuda"),
-                every_frame=DENOISE_EVERY_FRAME,
-                torch_compile=DENOISE_TORCH_COMPILE,
-            )
-            print(
-                f"[IMU Denoise] enabled, window={DENOISE_WINDOW_SIZE}, "
-                f"every_frame={DENOISE_EVERY_FRAME}, torch_compile={DENOISE_TORCH_COMPILE}, "
-                f"chunk={DENOISE_CHUNK_SIZE}, stride={DENOISE_STRIDE}, "
-                f"steps={DENOISE_STEPS}, interval={DENOISE_INTERVAL}, "
-                f"mode={DENOISE_OUTPUT_MODE}, ema={DENOISE_EMA_ALPHA}, ckpt={DENOISE_CKPT}"
-            )
-        else:
-            print(f"[IMU Denoise] checkpoint not found, skip denoise: {DENOISE_CKPT}")
-            imu_denoiser = None
-
-    clock = Clock()
-
-    manager = MultiPortManager()
-    manager.connect_devices()
-
-    # 线程池
-    t_pool = []
-    # 连接传感器
-
-    start_data_threads(manager, receive_085_COM.data_up_buffer, receive_085_COM.data_down_buffer)
-    t_pool.append(Thread(target=data_transmit, kwargs={'fps': 30}))
-    # t_pool.append(Thread(target=dynamic_calibration, kwargs={'t_gap': 2}))
-    
-
-    # 依次启动线程
-    for t in t_pool:
-        t.start()
+        stage = OnlineGuarded(args.smpl, assume_flat_floor=args.stage_tran_flat_floor, device='cpu',
+                              profile=args.tran_profile, trans=args.trans,
+                              physics_python=args.physics_python, cuda_graph=CUDA_GRAPH_ENABLED)
+    return denoiser, lip, stage
 
 
-#
+def frontend(denoiser, lip, stage, acc, rot):
+    acc, rot = denoiser.step(acc.to(device), rot.to(device))
+    if len(denoiser.acc_buffer) < denoiser.window_size:
+        return None
+    if stage is not None:
+        return stage.prepare(lip.step, acc, rot)
+    pose, translation = lip.step(acc, rot)
+    return dict(pose=pose.cpu(), translation=translation.cpu(), ready=True,
+                stationary_prob=torch.empty(0), diagnostics={'status': 'pose_only'})
+
+
+def main(argv=None):
+    global device, CUDA_GRAPH_ENABLED
+    args = unity_args_setting(argv)
+    if args.device == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested but not available')
+    device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device)
+    CUDA_GRAPH_ENABLED = args.cuda_graph and device.type == 'cuda'
+    torch.set_num_threads(args.torch_threads)
+    torch.set_float32_matmul_precision('highest')
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    output = (args.output_dir or ROOT / 'logs' / ('inference_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f'))).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    stop, packets = threading.Event(), queue.Queue(maxsize=2)
+    producer = None
+    server = source = stage = denoiser = lip = writer = None
+    failures = []
+    report = dict(input=args.input, protocol=args.protocol, trans=args.trans, tran_profile=args.tran_profile,
+                  device=str(device), cuda_graph_requested=args.cuda_graph, fps=30, physics_fps=60 if args.trans == 'c129' else None,
+                  frames_in=0, frames_out=0, error=None)
+    started = None
+    try:
+        server, orders = make_server(args, output)
+        source = (SerialSource if args.input == 'serial' else OfflineSource)(args, server, orders, output)
+        denoiser, lip, stage = load_models(args)
+        # Allocate graph/solver workspaces using synthetic frames, then reset all state.
+        print(f'Preparing models: trans={args.trans}, profile={args.tran_profile}, device={device}', flush=True)
+        with torch.inference_mode():
+            for _ in range(60):
+                row = frontend(denoiser, lip, stage, torch.zeros(10, 3), torch.eye(3).repeat(10, 1, 1))
+                if row is not None and stage is not None:
+                    stage.finish(row)
+            denoiser.reset()
+            lip.reset()
+            if stage is not None:
+                stage.reset()
+        source.prepare()
+        server.unity_enabled = args.unity
+        server.unity_start(run_unity_package=True)
+        writer = PredictionWriter(output, args.record_inputs)
+
+        def put(item):
+            while not stop.is_set():
+                try:
+                    packets.put(item, timeout=.1)
+                    return True
+                except queue.Full:
+                    pass
+            return False
+
+        def produce():
+            try:
+                with torch.inference_mode():
+                    index, segment = 0, None
+                    while not stop.is_set():
+                        if args.max_frames and index >= args.max_frames:
+                            break
+                        if args.run_seconds and index >= int(args.run_seconds * 30):
+                            break
+                        if not args.fast:
+                            # Do not burst through stale live samples after a stall.
+                            planned = started + index / 30
+                            if args.input == 'serial' and index:
+                                planned = max(planned, last_sampled + 1/30)
+                            if stop.wait(max(0, planned - time.perf_counter())):
+                                break
+                        try:
+                            acc, rot = source.sample(index)
+                        except StopIteration:
+                            break
+                        last_sampled = time.perf_counter()
+                        current_segment = int(source.segments[index]) if hasattr(source, 'segments') else 0
+                        if current_segment != segment:
+                            if segment is not None:
+                                # Queue a reset barrier so no old request reaches the new physics state.
+                                acknowledged = threading.Event()
+                                if not put(('reset', acknowledged)):
+                                    break
+                                while not stop.is_set() and not acknowledged.wait(.1):
+                                    pass
+                                if stop.is_set():
+                                    break
+                                denoiser.reset()
+                                lip.reset()
+                                if stage is not None:
+                                    stage.reset()
+                            segment = current_segment
+                        writer.add_input(index, acc, rot, segment)
+                        began = time.perf_counter()
+                        row = frontend(denoiser, lip, stage, acc, rot)
+                        report['frames_in'] += 1
+                        if row is not None:
+                            row['segment_id'] = segment
+                            if not put(('frame', index, row, (time.perf_counter()-began)*1000)):
+                                break
+                        index += 1
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                put(('end',))
+
+        started = time.perf_counter()
+        producer = threading.Thread(target=produce, name='causal-frontend', daemon=True)
+        producer.start()
+        last_print, print_count = started, 0
+        while True:
+            try:
+                item = packets.get(timeout=.5)
+            except queue.Empty:
+                if not producer.is_alive():
+                    break
+                continue
+            if item[0] == 'end':
+                break
+            if item[0] == 'reset':
+                item[1].set()
+                continue
+            _, index, row, front_ms = item
+            began = time.perf_counter()
+            if stage is not None:
+                row = stage.finish(row)
+            physics_ms = (time.perf_counter()-began)*1000
+            if args.unity:
+                translation = row['translation'].clone()
+                translation[1] += args.unity_height_offset
+                server.update_data_global(pose_mat_to_repr(row['pose'], 'AXIS_ANGLE'), translation)
+            writer.add(index, row, front_ms, physics_ms)
+            if args.print_prob:
+                from stage_tran.config import STATIONARY_NAMES
+                probability = row['stationary_prob'].tolist()
+                names = STATIONARY_NAMES if len(probability) == 5 else ('left_foot', 'right_foot')
+                print('[prob] ' + ' '.join(f'{name}={value:.4f}' for name, value in zip(names, probability)), flush=True)
+            print_count += 1
+            now = time.perf_counter()
+            if now-last_print >= 1:
+                print(f'FPS: {print_count/(now-last_print):.2f} | frontend: {front_ms:.1f} ms | '
+                      f'physics: {physics_ms:.1f} ms | frame: {index} | {row["diagnostics"]["status"]}', flush=True)
+                last_print, print_count = now, 0
+        producer.join()
+        if failures:
+            raise failures[0]
+    except KeyboardInterrupt:
+        report['error'] = 'KeyboardInterrupt'
+    except Exception as error:
+        report['error'] = f'{type(error).__name__}: {error}'
+        print(report['error'], flush=True)
+    finally:
+        stop.set()
+        if producer is not None:
+            producer.join(timeout=30)
+        if source is not None:
+            source.close()
+        if stage is not None:
+            stage.close()
+        if server is not None:
+            server.close_unity()
+            server.udp_client.close()
+        if writer is not None:
+            writer.close()
+            report.update(frames_out=writer.count, prediction_chunks=writer.chunks, input_chunks=writer.input_chunks)
+        if denoiser is not None:
+            report['fgp_cuda_graph'] = denoiser.model.cuda_graph_status
+        if lip is not None:
+            report['lip_cuda_graph'] = lip.cuda_graph_status
+        if stage is not None:
+            report['gru_cuda_graph'] = stage.stage.model.cuda_graph_status
+            report['stationary_joints'] = stage.stage.model.stationary_joints
+            report['physics_worker'] = stage.physics.worker_config if stage.physics is not None else None
+        report['elapsed_seconds'] = None if started is None else time.perf_counter()-started
+        (output / 'report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+        print('Results: ' + str(output), flush=True)
+    return 0 if report['error'] is None else 130 if report['error'] == 'KeyboardInterrupt' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

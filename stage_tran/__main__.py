@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smpl", type=Path)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--tran-profile", choices=("current", "fivepoint"), default="current")
     parser.add_argument("--assume-flat-floor", action="store_true", required=True)
     args = parser.parse_args()
     if args.output.exists():
@@ -32,7 +33,8 @@ def main():
         raise ValueError("Pose and IMU tensors must have equal nonzero frame counts at 30 Hz")
     if pose.shape[1:] != (24, 3, 3) or acc.shape[1:] != (10, 3) or rotation.shape[1:] != (10, 3, 3):
         raise ValueError("Expected pose [T,24,3,3], acceleration [T,10,3], rotations [T,10,3,3]")
-    tracker = OnlineGuarded(args.smpl, assume_flat_floor=args.assume_flat_floor, device=args.device)
+    tracker = OnlineGuarded(args.smpl, assume_flat_floor=args.assume_flat_floor,
+                            device=args.device, profile=args.tran_profile)
     rows, diagnostics = [], []
     for index in range(len(pose)):
         result = tracker.update(pose[index], acc_world=acc[index], imu_rotation=rotation[index])
@@ -43,11 +45,14 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "method": "online_guarded", "fps": tracker.config["fps"], "config": tracker.config,
+        "tran_profile": args.tran_profile,
         "scoring_start": tracker.config["warmup_frames"],
         "ready": torch.tensor([r["ready"] for r in rows]),
         "invalid_imu_held": torch.tensor([r["invalid_imu_held"] for r in rows]),
         **{key: torch.stack([r[key] for r in rows]) for key in
-           ("pose", "joints", "translation", "translation_v3", "v_world", "contact_prob")},
+           ("pose", "joints", "translation", "translation_v3", "v_world", "contact_prob",
+            "stationary_prob", "foot_contact_prob")},
+        "stationary_joints": tuple(rows[0]["stationary_joints"]),
         "diagnostics": diagnostics,
     }, args.output)
     print(f"Saved {args.output}")

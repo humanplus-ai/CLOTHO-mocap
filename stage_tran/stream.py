@@ -9,7 +9,7 @@ from .contact_refiner import refine_contact_outputs
 from .features import build_tran_features, contact_motion_features, MOTION_FEATURE_DIM
 from .reliability import reliability_features, temporal_features
 from .smpl import forward_kinematics
-from .trajectory import ContactCorrection, correct_contact_velocity, decode_world_velocity
+from .trajectory import ContactCorrection, correct_contact_velocity, decode_world_velocity, select_foot_contacts
 
 
 class V3Stream:
@@ -72,7 +72,8 @@ class V3Stream:
                 torch.stack([item[i] for item in self.raw_history]) for i in range(3)
             ]
             y = refine_contact_outputs(self.model, raw_y, raw_rotation, raw_feet, fps=self.fps)[-1]
-        probability = y[4:].sigmoid()
+        probability = y[self.model.contact_slice].sigmoid()
+        foot_probability = select_foot_contacts(probability)
         raw_velocity = decode_world_velocity(y[None], current_rotation[None])[0]
         learned = raw_velocity
         reliability = torch.zeros(2, device=self.device)
@@ -84,7 +85,8 @@ class V3Stream:
             prior = self.model.sequence_config.get("pre_correction")
             if prior:
                 learned = correct_contact_velocity(
-                    decode_world_velocity(tail_y, tail_rotation), tail_y[:, 4:].sigmoid(),
+                    decode_world_velocity(tail_y, tail_rotation),
+                    select_foot_contacts(tail_y[:, self.model.contact_slice].sigmoid()),
                     tail_feet, fps=self.fps, settings=ContactCorrection(**prior),
                 )[-1]
             residual = getattr(self.model, "velocity_residual", None)
@@ -102,17 +104,20 @@ class V3Stream:
         if ready and self.previous_learned is not None:
             velocity = correct_contact_velocity(
                 torch.stack((self.previous_learned, learned)),
-                torch.stack((self.previous_probability, probability)),
+                torch.stack((self.previous_probability, foot_probability)),
                 torch.stack((self.previous_foot, current_feet)), fps=self.fps,
                 settings=ContactCorrection(**self.model.inference_config.get("correction", {})),
             )[-1]
         if ready:
-            self.previous_learned, self.previous_probability, self.previous_foot = learned, probability, current_feet
+            self.previous_learned, self.previous_probability, self.previous_foot = learned, foot_probability, current_feet
             # Source frame 29 is the scored origin; discard pre-warmup motion.
             if self.frame >= self.window_len:
                 self.root += velocity.detach().cpu().double() / self.fps
         return {
             "frame": self.frame, "ready": ready, "translation_v3": self.root.clone(),
             "v_world": velocity.cpu(), "v_world_raw": raw_velocity.cpu(),
-            "contact_prob": probability.cpu(), "zero_velocity_reliability": reliability.cpu(),
+            "contact_prob": probability.cpu(), "stationary_prob": probability.cpu(),
+            "foot_contact_prob": foot_probability.cpu(),
+            "stationary_joints": self.model.stationary_joints,
+            "zero_velocity_reliability": reliability.cpu(),
         }

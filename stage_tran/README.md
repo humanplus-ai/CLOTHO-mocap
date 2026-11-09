@@ -1,5 +1,8 @@
 # StageTran online_guarded
 
+当前统一入口支持 `--trans current|c129` 和 `--tran-profile current|fivepoint`。
+用法与本地验证见 [统一推理说明](../README_INFERENCE.md)。下文保留原平地方法说明。
+
 Standalone deployment of the 2026-10-18 selected flat-floor method. The runtime
 uses local files only and does not import EgoGarment, SLAM, research scripts,
 viewers, or training datasets.

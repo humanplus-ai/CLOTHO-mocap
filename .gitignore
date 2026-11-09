@@ -41,3 +41,8 @@ data/
 
 # Logs
 *.log
+
+# Local integration comparisons, native caches, and inference output
+.integration/
+logs/
+stage_tran/physics/.cache/
