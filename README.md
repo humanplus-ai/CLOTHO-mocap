@@ -21,7 +21,7 @@ cd CLOTHO-mocap
 | 资源包 | 内容 | 用途 |
 | --- | --- | --- |
 | `fgp_realtime_weights.zip` | 两套完整 ONNX 目录、SMPL、物理缓存、carticulate `.pyd/.dll` | 两个入口均需要 |
-| `fgp_realtime_viewers.zip` | `single_studio_exe` 与 `global_exe` 的完整运行文件 | Unity 实时显示和 debug GT 对比 |
+| `fgp_realtime_viewers.zip` | `single_studio_exe`、`global_exe`、`michelle_exe`、`ybot_exe` 四套完整运行文件 | 默认单人、GT 对比、Michelle 和 YBot 显示 |
 
 解压后应有：
 
@@ -39,7 +39,13 @@ stage_tran_gp/assets/dynamics_0e8c0bbbbc635dcb_002.npz
 Unity_exe/
   single_studio_exe/FGPSingle.exe
   global_exe/global1.exe
+  michelle_exe/FGPMichelle.exe
+  ybot_exe/FGPYBot.exe
 ```
+
+每套播放器的 `.exe`、对应 `_Data/`、`MonoBleedingEdge/` 和运行库都在包内。
+Michelle/YBot 使用 `TuanjiePlayer.dll`，其余两套使用 `UnityPlayer.dll`；请解压完整目录。
+更新旧部署时，同时更新分支代码（或代码 ZIP）和播放器 ZIP，使 `deployment_viewers.json` 与资源匹配。
 
 两套 ONNX 都已包含 GP 和 LIP，以及 `lip_initial_states.npz`、`gp_initial_states.npz`。
 **不需要再复制 CANO/LIP/GP 的 `.pth`**；JSON 和 NPZ 必须随 ONNX 一起保留。
@@ -62,7 +68,7 @@ check_windows.cmd
 
 安装脚本在仓库内创建 `.venv`（Conda Python 3.9）和 `.venv-physics`（Conda Python 3.8），
 分别安装 CPU 版 Torch 2.8.0 / 2.0.1 及固定版本依赖。
-检查脚本校验全部资源的 SHA256，并对两套 ONNX 分别运行 debug 和 realtime 推理链，
+检查脚本校验模型资源及四套播放器的 SHA256，并对两套 ONNX 分别运行 debug 和 realtime 推理链，
 包含 GP 原生物理求解。合成输入仅用于安装检查，不衡量动作精度，也不会连接串口或启动 Unity。
 
 如 DLL 加载失败，先检查 Python 必须是 64 位、物理环境必须是 3.8，且同目录四个二进制文件齐全；
@@ -90,8 +96,20 @@ run_realtime.cmd --port COM6
 run_realtime.cmd --port COM6 --onnx-dir models/onnx_cano_s_ep120_fast
 ```
 
-默认播放器是 `single_global`。本包提供它及 debug 默认 GT 对比播放器；
-Michelle/YBot 为可选模式，需要另行复制相应完整 Unity 目录。
+默认播放器是 `single_global`。Michelle 和 YBot 已包含在同一个播放器 ZIP 中，可直接切换：
+
+```bat
+run_realtime.cmd --port COM6 --mode single_global_michelle
+run_realtime.cmd --port COM6 --mode single_global_ybot
+```
+
+| `--mode` | 播放器 | 支持入口 |
+| --- | --- | --- |
+| `single_global` | `single_studio_exe/FGPSingle.exe` | realtime / debug |
+| `single_global_michelle` | `michelle_exe/FGPMichelle.exe` | realtime / debug |
+| `single_global_ybot` | `ybot_exe/FGPYBot.exe` | realtime / debug |
+| `compare_global` | `global_exe/global1.exe` | debug GT 对比 |
+
 运行期间不要让别的串口工具占用同一个 COM；首次启动时允许播放器在本机通信。
 
 ## 4. Debug 离线回放
@@ -108,6 +126,13 @@ run_debug.cmd --offline-dir "D:\recordings\session_xxx" --onnx-dir models/onnx_c
 ```
 
 没有 GT 时自动只显示预测；有 GT 时使用 `global_exe/global1.exe` 对比。
+指定 Michelle/YBot 时只显示预测角色，关闭 GT 对比：
+
+```bat
+run_debug.cmd --offline-dir "D:\recordings\session_xxx" --mode single_global_michelle
+run_debug.cmd --offline-dir "D:\recordings\session_xxx" --mode single_global_ybot
+```
+
 不启动 Unity 的检查方式：
 
 ```bat

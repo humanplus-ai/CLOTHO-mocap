@@ -84,7 +84,7 @@ def smoke(env, frames=90):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--smoke', action='store_true', help='Run both entries, two bundles and native physics on synthetic input')
-    parser.add_argument('--viewers', action='store_true', help='Also require both default Unity players')
+    parser.add_argument('--viewers', action='store_true', help='Also require all four bundled Unity players')
     args = parser.parse_args()
     inventory = json.loads((ROOT / 'deployment_assets.json').read_text(encoding='utf-8'))['files']
     for relative, expected in inventory.items():
@@ -95,8 +95,12 @@ def main():
             raise ValueError('Asset checksum mismatch: ' + relative)
     print(f'[PASS] {len(inventory)} asset SHA256 checks', flush=True)
     if args.viewers:
-        for folder, executable in (('single_studio_exe', 'FGPSingle'), ('global_exe', 'global1')):
-            for suffix in (executable + '.exe', executable + '_Data', 'UnityPlayer.dll', 'MonoBleedingEdge'):
+        for folder, executable, player in (
+                ('single_studio_exe', 'FGPSingle', 'UnityPlayer.dll'),
+                ('global_exe', 'global1', 'UnityPlayer.dll'),
+                ('michelle_exe', 'FGPMichelle', 'TuanjiePlayer.dll'),
+                ('ybot_exe', 'FGPYBot', 'TuanjiePlayer.dll')):
+            for suffix in (executable + '.exe', executable + '_Data', player, 'MonoBleedingEdge'):
                 path = ROOT / 'Unity_exe' / folder / suffix
                 if not path.exists():
                     raise FileNotFoundError(f'Missing {path}; unpack fgp_realtime_viewers.zip')
